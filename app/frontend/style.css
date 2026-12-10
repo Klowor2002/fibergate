@@ -1,0 +1,15 @@
+body { font-family: system-ui, sans-serif; max-width: 720px; margin: 0 auto; padding: 1rem; color: #1a1a1a; background: #fafafa; }
+header h1 { margin-bottom: 0; }
+.sub { color: #555; margin-top: 0.2rem; }
+section { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.2rem; margin: 1rem 0; }
+label { display: block; margin: 0.7rem 0; font-weight: 600; }
+input, textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 0.3rem; padding: 0.5rem; font: inherit; border: 1px solid #bbb; border-radius: 4px; }
+button { padding: 0.6rem 1.1rem; font: inherit; background: #14532d; color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+button:hover { background: #166534; }
+.invoice, .content { white-space: pre-wrap; word-break: break-all; background: #f4f4f4; border: 1px solid #ddd; border-radius: 4px; padding: 0.75rem; }
+.status { font-weight: 700; }
+.status.paid { color: #166534; }
+.hint { color: #555; font-size: 0.9rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 0.4rem 0.3rem; border-bottom: 1px solid #eee; }
+footer { color: #777; font-size: 0.85rem; text-align: center; }

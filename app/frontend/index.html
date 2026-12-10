@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FiberGate — paid links on Fiber</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>FiberGate</h1>
+  <p class="sub">Paid links on Fiber payment channels &middot; CKB testnet &middot; no account, no card, no cut</p>
+</header>
+<main>
+  <section id="paywall" hidden>
+    <h2 id="pw-title">Loading&hellip;</h2>
+    <p>Price: <strong id="pw-price"></strong></p>
+    <div id="pw-unpaid">
+      <p>Pay this Fiber invoice from your Fiber wallet or node, then this page unlocks automatically:</p>
+      <pre id="pw-invoice" class="invoice"></pre>
+      <p><button id="pw-copy">Copy invoice</button>
+      <span id="pw-status" class="status">Status: checking&hellip;</span></p>
+      <p class="hint">With fnn-cli: <code>fnn-cli payment send_payment --invoice &lt;invoice above&gt;</code></p>
+    </div>
+    <div id="pw-paid" hidden>
+      <p class="status paid">&#10003; Paid — content unlocked:</p>
+      <pre id="pw-content" class="content"></pre>
+    </div>
+    <p><a href="/">Create your own paid link</a></p>
+  </section>
+
+  <section id="create">
+    <h2>Create a paid link</h2>
+    <form id="create-form">
+      <label>Title <input id="f-title" maxlength="200" required placeholder="My article, my file, my video&hellip;"></label>
+      <label>Price (CKB, testnet) <input id="f-price" type="number" min="0.00000001" step="any" required placeholder="1"></label>
+      <label>Content (shown only after payment)
+        <textarea id="f-content" rows="6" maxlength="100000" required placeholder="Paste the article text, file link or video link here&hellip;"></textarea></label>
+      <button type="submit">Create paid link</button>
+    </form>
+    <div id="created" hidden>
+      <h3>Your paid link is live</h3>
+      <p>Share: <a id="created-url" href="#"></a></p>
+      <p>Status: <span id="created-status" class="status">Active</span></p>
+      <p class="hint">Creator token (save it — needed to cancel this link):
+      <code id="created-token"></code></p>
+    </div>
+  </section>
+
+  <section id="dashboard">
+    <h2>Dashboard</h2>
+    <p id="dash-summary">Loading&hellip;</p>
+    <table>
+      <thead><tr><th>Title</th><th>Price (CKB)</th><th>Status</th><th>Link</th></tr></thead>
+      <tbody id="dash-rows"></tbody>
+    </table>
+  </section>
+</main>
+<footer><p>FiberGate &middot; Fiber Network hackathon entry &middot; testnet only, no real funds.</p></footer>
+<script src="/app.js"></script>
+</body>
+</html>

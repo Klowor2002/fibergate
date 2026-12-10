@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""FiberGate backend — paid links on Fiber payment channels (CKB testnet).
+
+Stdlib-only Python. Talks JSON-RPC to the local fnn node (default
+http://127.0.0.1:8227) and keeps links + payment states in SQLite.
+
+RPC surface proven live against fnn v0.10.1 (2026-12-06):
+  new_invoice  params [{"amount": "0x<hex shannons>", "currency": "Fibt",
+                       "description": str, "expiry": "0x<hex seconds>"}]
+               -> {"invoice_address": "fibt1...", "invoice": {"data": {"payment_hash": "0x..."}}}
+  get_invoice  params [{"payment_hash": "0x..."}]
+               -> {..., "status": "Open" | "Cancelled" | ...}
+  cancel_invoice params [{"payment_hash": "0x..."}] -> {..., "status": "Cancelled"}
+Currency on testnet is "Fibt" (not "CKB" — the node rejects "CKB").
+Expiry is a hex string. Amounts are shannons (1 CKB = 10^8 shannons).
+
+Unlock model (v2, self-audit 2026-12-10): EVERY buyer gets a FRESH invoice
+(POST /api/links/<id>/invoice). Content is served only when THAT invoice is
+Paid/Settled and the requester presents its payment_hash. A single shared
+invoice per link would be broken: the payment_hash is decodable from the
+invoice itself, so once anyone paid, every visitor could unlock. Per-buyer
+invoices make each unlock cost one real payment. No accounts, no sessions.
+Link management (cancel) requires the creator_token issued at creation.
+
+Endpoints (all JSON):
+  GET  /health                         -> {"ok": true, "fnn_pubkey": ...}
+  POST /api/links                      {title, content, price_shannons}
+                                       -> 201 {id, url, price_shannons,
+                                               status, creator_token}
+  GET  /api/links/<id>                 public meta (no content, no hashes)
+  POST /api/links/<id>/invoice         -> 201 {invoice_address, payment_hash,
+                                               status, expires_in_seconds}
+  GET  /api/links/<id>/status?ph=...   {status, paid_at} (live refresh)
+  GET  /api/links/<id>/content?ph=...  content iff that invoice paid
+  GET  /api/dashboard                  {links, paid_count, total_earned_shannons}
+  POST /api/links/<id>/cancel          {creator_token} -> cancels link +
+                                       its open invoices
+
+Env: FNN_RPC_URL (default http://127.0.0.1:8227), FIBERGATE_CURRENCY
+(default Fibt), FIBERGATE_PORT (default 8080), FIBERGATE_DB (default
+<app dir>/data/fibergate.db). Binds 127.0.0.1 only.
+"""
+import json
+import mimetypes
+import os
+import secrets
+import sqlite3
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FNN_RPC_URL = os.environ.get("FNN_RPC_URL", "http://127.0.0.1:8227")
+CURRENCY = os.environ.get("FIBERGATE_CURRENCY", "Fibt")
+PORT = int(os.environ.get("FIBERGATE_PORT", "8080"))
+DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
+INVOICE_EXPIRY_SECONDS = 3600
+WATCH_INTERVAL_SECONDS = 10
+MAX_BODY_BYTES = 256 * 1024
+MAX_OPEN_INVOICES_PER_LINK = 50
+
+# Invoice statuses that mean "money landed". "Open"/"Cancelled" seen live;
+# "Paid"/"Settled" are the fnn invoice-status spellings per the Fiber docs —
+# the end-to-end demo verifies which one the node actually returns; the
+# watcher records the raw status either way.
+PAID_STATUSES = {"Paid", "Settled"}
+
+MAX_TITLE = 200
+MAX_CONTENT = 100_000
+MAX_PRICE_SHANNONS = 10_000 * 10**8  # 10,000 CKB
+
+
+# ---------- fnn JSON-RPC client ----------
+def fnn_rpc(method, params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                       "params": params}).encode()
+    req = urllib.request.Request(FNN_RPC_URL, data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.load(resp)
+    if "error" in payload:
+        raise RuntimeError(f"fnn {method} error: {payload['error']}")
+    return payload["result"]
+
+
+def fnn_new_invoice(amount_shannons, description):
+    result = fnn_rpc("new_invoice", [{
+        "amount": hex(amount_shannons),
+        "currency": CURRENCY,
+        "description": description,
+        "expiry": hex(INVOICE_EXPIRY_SECONDS),
+    }])
+    return result["invoice_address"], result["invoice"]["data"]["payment_hash"]
+
+
+def fnn_get_invoice(payment_hash):
+    return fnn_rpc("get_invoice", [{"payment_hash": payment_hash}])
+
+
+def fnn_cancel_invoice(payment_hash):
+    return fnn_rpc("cancel_invoice", [{"payment_hash": payment_hash}])
+
+
+# ---------- store ----------
+def db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""CREATE TABLE IF NOT EXISTS links (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        price_shannons INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'Active',
+        creator_token TEXT,
+        created_at INTEGER NOT NULL
+    )""")
+    # v1 -> v2 migration: v1 links carried invoice columns (NOT NULL) and
+    # no creator_token. Rebuild the table, preserving rows; v1 invoice
+    # columns are dropped (those invoices were test artifacts).
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(links)")}
+    if "invoice_address" in cols:
+        conn.execute("ALTER TABLE links RENAME TO links_v1")
+        conn.execute("""CREATE TABLE links (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            content TEXT NOT NULL,
+            price_shannons INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Active',
+            creator_token TEXT,
+            created_at INTEGER NOT NULL
+        )""")
+        conn.execute(
+            "INSERT INTO links (id, title, content, price_shannons, status,"
+            " creator_token, created_at) SELECT id, title, content,"
+            " price_shannons, CASE WHEN status='Cancelled' THEN 'Cancelled'"
+            " ELSE 'Active' END, NULL, created_at FROM links_v1")
+        conn.execute("DROP TABLE links_v1")
+    elif "creator_token" not in cols:
+        conn.execute("ALTER TABLE links ADD COLUMN creator_token TEXT")
+    conn.execute("""CREATE TABLE IF NOT EXISTS invoices (
+        payment_hash TEXT PRIMARY KEY,
+        link_id TEXT NOT NULL REFERENCES links(id),
+        invoice_address TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        paid_at INTEGER
+    )""")
+    conn.commit()
+    return conn
+
+
+DB = db()
+DB_LOCK = threading.Lock()
+
+
+def link_to_public(row, paid_count=0):
+    # SECURITY: never publish payment_hashes or the creator_token here.
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "price_shannons": row["price_shannons"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "paid_count": paid_count,
+    }
+
+
+def get_link(link_id):
+    with DB_LOCK:
+        return DB.execute("SELECT * FROM links WHERE id=?",
+                          (link_id,)).fetchone()
+
+
+def refresh_invoice(inv):
+    """Ask fnn for the live invoice status; persist any change."""
+    try:
+        live = fnn_get_invoice(inv["payment_hash"])
+    except Exception:
+        return inv  # fnn unreachable: keep last known status
+    status = live.get("status", inv["status"])
+    if status != inv["status"]:
+        with DB_LOCK:
+            paid_at = int(time.time()) if status in PAID_STATUSES \
+                else inv["paid_at"]
+            DB.execute("UPDATE invoices SET status=?, paid_at=? "
+                       "WHERE payment_hash=?",
+                       (status, paid_at, inv["payment_hash"]))
+            DB.commit()
+            inv = DB.execute("SELECT * FROM invoices WHERE payment_hash=?",
+                             (inv["payment_hash"],)).fetchone()
+    return inv
+
+
+def watch_loop():
+    """Background watcher: poll every open invoice so the dashboard stays
+    fresh even when nobody is polling a link page."""
+    while True:
+        try:
+            with DB_LOCK:
+                rows = DB.execute(
+                    "SELECT * FROM invoices WHERE status='Open'").fetchall()
+            for row in rows:
+                refresh_invoice(row)
+        except Exception:
+            pass
+        time.sleep(WATCH_INTERVAL_SECONDS)
+
+
+# ---------- HTTP ----------
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # keep logs quiet; only method/path via explicit prints
+
+    def _send(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > MAX_BODY_BYTES:
+            raise ValueError("body too large")
+        return json.loads(self.rfile.read(length) or b"{}")
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        qs = parse_qs(parsed.query)
+        try:
+            # Static frontend (app/frontend/). /l/<id> serves the paywall page.
+            if parsed.path == "/" or parsed.path.startswith("/l/") \
+                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
+                                                         "style.css")):
+                fname = "index.html" if parsed.path in ("/",) \
+                    or parsed.path.startswith("/l/") else parts[0]
+                fpath = os.path.join(HERE, "frontend", fname)
+                if os.path.isfile(fpath):
+                    with open(fpath, "rb") as f:
+                        data = f.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type",
+                                     mimetypes.guess_type(fname)[0]
+                                     or "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            if parsed.path == "/health":
+                try:
+                    info = fnn_rpc("node_info", [])
+                    self._send(200, {"ok": True,
+                                     "fnn_pubkey": info.get("pubkey"),
+                                     "currency": CURRENCY})
+                except Exception as e:
+                    self._send(200, {"ok": False, "fnn_error": str(e),
+                                     "currency": CURRENCY})
+                return
+            if parsed.path == "/api/dashboard":
+                with DB_LOCK:
+                    rows = DB.execute(
+                        "SELECT l.*, (SELECT COUNT(*) FROM invoices i "
+                        "WHERE i.link_id=l.id AND i.status IN "
+                        "('Paid','Settled')) AS paid_count FROM links l "
+                        "ORDER BY l.created_at DESC").fetchall()
+                    agg = DB.execute(
+                        "SELECT COUNT(*) AS n, COALESCE(SUM(l.price_shannons),0)"
+                        " AS earned FROM invoices i JOIN links l "
+                        "ON l.id=i.link_id WHERE i.status IN "
+                        "('Paid','Settled')").fetchone()
+                self._send(200, {
+                    "links": [link_to_public(r, r["paid_count"]) for r in rows],
+                    "paid_count": agg["n"],
+                    "total_earned_shannons": agg["earned"],
+                })
+                return
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "links":
+                row = get_link(parts[2])
+                if not row:
+                    self._send(404, {"error": "link not found"})
+                    return
+                with DB_LOCK:
+                    paid = DB.execute(
+                        "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
+                        "AND status IN ('Paid','Settled')",
+                        (parts[2],)).fetchone()["n"]
+                self._send(200, link_to_public(row, paid))
+                return
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "links" \
+                    and parts[3] in ("status", "content"):
+                link_id = parts[2]
+                ph = (qs.get("ph") or [None])[0]
+                row = get_link(link_id)
+                if not row:
+                    self._send(404, {"error": "link not found"})
+                    return
+                if not ph:
+                    self._send(400, {"error": "ph (payment_hash) required"})
+                    return
+                with DB_LOCK:
+                    inv = DB.execute(
+                        "SELECT * FROM invoices WHERE payment_hash=? "
+                        "AND link_id=?", (ph, link_id)).fetchone()
+                if not inv:
+                    self._send(404, {"error": "invoice not found for link"})
+                    return
+                inv = refresh_invoice(inv)
+                if parts[3] == "status":
+                    self._send(200, {"id": link_id, "status": inv["status"],
+                                     "paid_at": inv["paid_at"]})
+                    return
+                if inv["status"] not in PAID_STATUSES:
+                    self._send(402, {"error": "not paid",
+                                     "status": inv["status"]})
+                    return
+                out = link_to_public(row)
+                out["content"] = row["content"]
+                self._send(200, out)
+                return
+            self._send(404, {"error": "not found"})
+        except Exception as e:
+            self._send(500, {"error": str(e)})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        try:
+            if parsed.path == "/api/links":
+                body = self._read_json()
+                title = str(body.get("title") or "").strip()
+                content = str(body.get("content") or "")
+                price = body.get("price_shannons")
+                if not title or len(title) > MAX_TITLE:
+                    self._send(400, {"error": "title required, max 200 chars"})
+                    return
+                if not content or len(content) > MAX_CONTENT:
+                    self._send(400, {"error": "content required, max 100000 chars"})
+                    return
+                if not isinstance(price, int) or isinstance(price, bool) \
+                        or price <= 0 or price > MAX_PRICE_SHANNONS:
+                    self._send(400, {"error": "price_shannons must be a positive "
+                                              "integer <= 1000000000000"})
+                    return
+                link_id = secrets.token_urlsafe(6)
+                creator_token = secrets.token_urlsafe(24)
+                now = int(time.time())
+                with DB_LOCK:
+                    DB.execute(
+                        "INSERT INTO links (id, title, content, price_shannons,"
+                        " status, creator_token, created_at)"
+                        " VALUES (?,?,?,?, 'Active', ?, ?)",
+                        (link_id, title, content, price, creator_token, now))
+                    DB.commit()
+                    row = DB.execute("SELECT * FROM links WHERE id=?",
+                                     (link_id,)).fetchone()
+                out = link_to_public(row)
+                out["url"] = f"/l/{link_id}"
+                # Shown ONCE to the creator; required to cancel the link.
+                out["creator_token"] = creator_token
+                self._send(201, out)
+                return
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "links" \
+                    and parts[3] == "invoice":
+                link_id = parts[2]
+                row = get_link(link_id)
+                if not row:
+                    self._send(404, {"error": "link not found"})
+                    return
+                if row["status"] != "Active":
+                    self._send(410, {"error": "link is not active",
+                                     "status": row["status"]})
+                    return
+                with DB_LOCK:
+                    open_n = DB.execute(
+                        "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
+                        "AND status='Open'", (link_id,)).fetchone()["n"]
+                if open_n >= MAX_OPEN_INVOICES_PER_LINK:
+                    self._send(429, {"error": "too many open invoices for "
+                                              "this link; retry shortly"})
+                    return
+                invoice_address, payment_hash = fnn_new_invoice(
+                    row["price_shannons"], f"FiberGate: {row['title'][:120]}")
+                now = int(time.time())
+                with DB_LOCK:
+                    DB.execute(
+                        "INSERT INTO invoices (payment_hash, link_id,"
+                        " invoice_address, status, created_at)"
+                        " VALUES (?,?,?, 'Open', ?)",
+                        (payment_hash, link_id, invoice_address, now))
+                    DB.commit()
+                self._send(201, {
+                    "invoice_address": invoice_address,
+                    "payment_hash": payment_hash,
+                    "status": "Open",
+                    "expires_in_seconds": INVOICE_EXPIRY_SECONDS,
+                })
+                return
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "links" \
+                    and parts[3] == "cancel":
+                link_id = parts[2]
+                body = self._read_json()
+                row = get_link(link_id)
+                if not row:
+                    self._send(404, {"error": "link not found"})
+                    return
+                token = str(body.get("creator_token") or "")
+                if not row["creator_token"] or not secrets.compare_digest(
+                        token, row["creator_token"]):
+                    self._send(403, {"error": "creator_token required"})
+                    return
+                with DB_LOCK:
+                    open_invs = DB.execute(
+                        "SELECT payment_hash FROM invoices WHERE link_id=? "
+                        "AND status='Open'", (link_id,)).fetchall()
+                for inv in open_invs:
+                    try:
+                        fnn_cancel_invoice(inv["payment_hash"])
+                    except Exception:
+                        pass
+                    with DB_LOCK:
+                        DB.execute("UPDATE invoices SET status='Cancelled' "
+                                   "WHERE payment_hash=?",
+                                   (inv["payment_hash"],))
+                        DB.commit()
+                with DB_LOCK:
+                    DB.execute("UPDATE links SET status='Cancelled' "
+                               "WHERE id=?", (link_id,))
+                    DB.commit()
+                    row = DB.execute("SELECT * FROM links WHERE id=?",
+                                     (link_id,)).fetchone()
+                self._send(200, link_to_public(row))
+                return
+            self._send(404, {"error": "not found"})
+        except ValueError as e:
+            self._send(413, {"error": str(e)})
+        except Exception as e:
+            self._send(500, {"error": str(e)})
+
+
+if __name__ == "__main__":
+    threading.Thread(target=watch_loop, daemon=True).start()
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    print(f"FiberGate backend on http://127.0.0.1:{PORT} "
+          f"(fnn {FNN_RPC_URL}, currency {CURRENCY})", flush=True)
+    server.serve_forever()
