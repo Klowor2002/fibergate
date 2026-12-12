@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+app/data/
+demo-evidence.log
+node/
+.DS_Store

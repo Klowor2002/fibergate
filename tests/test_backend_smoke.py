@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""FiberGate backend smoke tests — no real Fiber node required.
+
+Runs the real backend (subprocess, stdlib only) twice: once pointed at a
+dead fnn URL (the "judge cloned fresh, no node running" case) and once at
+an in-process mock fnn that flips invoices Open -> Paid after ~1s (the
+mint -> 402 -> Paid -> unlock flow). Run from the repo root:
+
+    python3 -m unittest discover -s tests -v
+"""
+import hashlib
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BACKEND = ROOT / "app" / "backend.py"
+PAID_AFTER_SECONDS = 1.0
+
+
+# ---------------- mock fnn node ----------------
+class _MockFnn(BaseHTTPRequestHandler):
+    created = {}  # payment_hash -> epoch created
+    counter = 0
+    lock = threading.Lock()
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length) or b"{}")
+        method, params = body.get("method"), body.get("params") or []
+        if method == "node_info":
+            result = {"pubkey": "02mockpubkey", "version": "0.10.1"}
+        elif method == "new_invoice":
+            with _MockFnn.lock:
+                _MockFnn.counter += 1
+                n = _MockFnn.counter
+            ph = "0x" + hashlib.sha256(f"mock-{n}-{time.time_ns()}".encode()).hexdigest()
+            _MockFnn.created[ph] = time.time()
+            result = {"invoice_address": "fibt1mock" + ph[2:14],
+                      "invoice": {"data": {"payment_hash": ph}}}
+        elif method == "get_invoice":
+            ph = params[0]["payment_hash"]
+            age = time.time() - _MockFnn.created.get(ph, time.time())
+            result = {"payment_hash": ph,
+                      "status": "Paid" if age > PAID_AFTER_SECONDS else "Open"}
+        elif method == "cancel_invoice":
+            result = {"status": "Cancelled"}
+        else:
+            result = {}
+        data = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+# ---------------- helpers ----------------
+def free_port(exclude=()):
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in exclude:
+            return port
+
+
+class Backend:
+    def __init__(self, fnn_url):
+        self.port = free_port()
+        self.base = f"127.0.0.1:{self.port}"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = open(os.path.join(self.tmp.name, "backend.log"), "wb")
+        env = dict(os.environ,
+                   FIBERGATE_PORT=str(self.port),
+                   FIBERGATE_DB=os.path.join(self.tmp.name, "test.db"),
+                   FNN_RPC_URL=fnn_url)
+        self.proc = subprocess.Popen(
+            [sys.executable, str(BACKEND)], env=env,
+            stdout=self.log, stderr=subprocess.STDOUT)
+        self._wait_ready()
+
+    def _wait_ready(self):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"backend exited early rc={self.proc.returncode}; "
+                                   f"log: {self.log_tail()}")
+            try:
+                status, _ = self.request("GET", "/health")
+                if status == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.1)
+        raise RuntimeError(f"backend not ready in 15s; log: {self.log_tail()}")
+
+    def log_tail(self):
+        self.log.flush()
+        try:
+            with open(os.path.join(self.tmp.name, "backend.log"), "rb") as f:
+                return f.read().decode(errors="replace")[-2000:]
+        except OSError:
+            return "?"
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+        self.log.close()
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, raw=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {}
+        data = raw
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        elif raw is not None:
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        payload = resp.read()
+        conn.close()
+        text = payload.decode(errors="replace")
+        try:
+            parsed = json.loads(text) if text else {}
+        except ValueError:
+            parsed = {"_text": text}
+        return resp.status, parsed
+
+    def create_link(self, title="Smoke", content="secret-content", price=100):
+        status, body = self.request("POST", "/api/links",
+                                     {"title": title, "content": content,
+                                      "price_shannons": price})
+        assert status == 201, (status, body)
+        return body
+
+
+_backend_no_node = None
+_backend_mock = None
+_mock_server = None
+_mock_thread = None
+
+
+def setUpModule():
+    global _backend_no_node, _backend_mock, _mock_server, _mock_thread
+    _mock_server = ThreadingHTTPServer(("127.0.0.1", 0), _MockFnn)
+    _mock_thread = threading.Thread(target=_mock_server.serve_forever, daemon=True)
+    _mock_thread.start()
+    mock_url = f"http://127.0.0.1:{_mock_server.server_address[1]}"
+    dead_url = f"http://127.0.0.1:{free_port(exclude=(_mock_server.server_address[1],))}"
+    _backend_mock = Backend(mock_url)
+    _backend_no_node = Backend(dead_url)
+
+
+def tearDownModule():
+    for b in (_backend_no_node, _backend_mock):
+        if b:
+            b.stop()
+    if _mock_server:
+        _mock_server.shutdown()
+        _mock_server.server_close()
+
+
+# ---------------- no fnn node (judge fresh clone) ----------------
+class NoNodeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.b = _backend_no_node
+
+    def test_health_reports_not_ok_but_200(self):
+        status, body = self.b.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertIn("unreachable", body["fnn_error"])
+        self.assertNotIn("urlopen", body["fnn_error"])
+        self.assertEqual(body["currency"], "Fibt")
+
+    def test_create_link_happy_path(self):
+        link = self.b.create_link(price=100000000)
+        self.assertEqual(link["status"], "Active")
+        self.assertTrue(link["url"].startswith("/l/"))
+        self.assertTrue(link["creator_token"])
+
+    def test_create_validation(self):
+        cases = [
+            ({"content": "x", "price_shannons": 100}, "missing title"),
+            ({"title": "   ", "content": "x", "price_shannons": 100}, "blank title"),
+            ({"title": "A" * 201, "content": "x", "price_shannons": 100}, "long title"),
+            ({"title": "T", "price_shannons": 100}, "missing content"),
+            ({"title": "T", "content": "", "price_shannons": 100}, "empty content"),
+            ({"title": "T", "content": "x"}, "missing price"),
+            ({"title": "T", "content": "x", "price_shannons": True}, "bool price"),
+            ({"title": "T", "content": "x", "price_shannons": 1.5}, "float price"),
+            ({"title": "T", "content": "x", "price_shannons": "100"}, "string price"),
+            ({"title": "T", "content": "x", "price_shannons": 0}, "zero price"),
+            ({"title": "T", "content": "x", "price_shannons": -5}, "negative price"),
+            ({"title": "T", "content": "x", "price_shannons": 10**13}, "huge price"),
+        ]
+        for payload, label in cases:
+            with self.subTest(label):
+                status, body = self.b.request("POST", "/api/links", payload)
+                self.assertEqual(status, 400, (label, status, body))
+                self.assertIn("error", body)
+
+    def test_create_long_content_rejected(self):
+        status, _ = self.b.request("POST", "/api/links",
+                                   {"title": "T", "content": "A" * 100001,
+                                    "price_shannons": 100})
+        self.assertEqual(status, 400)
+
+    def test_malformed_json_is_400_not_413(self):
+        status, body = self.b.request("POST", "/api/links", raw=b"notjson")
+        self.assertEqual(status, 400)
+        self.assertIn("JSON", body["error"])
+
+    def test_oversized_body_is_413(self):
+        raw = json.dumps({"title": "A" * 300000, "content": "x",
+                          "price_shannons": 100}).encode()
+        status, body = self.b.request("POST", "/api/links", raw=raw)
+        self.assertEqual(status, 413, (status, body))
+
+    def test_public_meta_leaks_nothing(self):
+        link = self.b.create_link()
+        status, meta = self.b.request("GET", f"/api/links/{link['id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(set(meta),
+                         {"id", "title", "price_shannons", "status",
+                          "created_at", "paid_count"})
+
+    def test_invoice_without_node_is_friendly_502(self):
+        link = self.b.create_link()
+        status, body = self.b.request("POST", f"/api/links/{link['id']}/invoice")
+        self.assertEqual(status, 502)
+        self.assertIn("Fiber node unreachable", body["error"])
+        self.assertNotIn("urlopen", json.dumps(body))
+
+    def test_status_and_content_guards(self):
+        link = self.b.create_link()
+        lid = link["id"]
+        self.assertEqual(self.b.request("GET", f"/api/links/{lid}/status")[0], 400)
+        self.assertEqual(self.b.request("GET", f"/api/links/{lid}/content")[0], 400)
+        self.assertEqual(self.b.request("GET", f"/api/links/{lid}/status?ph=0xdead")[0], 404)
+        self.assertEqual(self.b.request("GET", f"/api/links/{lid}/content?ph=0xdead")[0], 404)
+        self.assertEqual(self.b.request("GET", "/api/links/nope")[0], 404)
+        self.assertEqual(self.b.request("GET", "/nope")[0], 404)
+
+    def test_cancel_flow(self):
+        link = self.b.create_link()
+        lid, token = link["id"], link["creator_token"]
+        self.assertEqual(self.b.request("POST", f"/api/links/{lid}/cancel",
+                                        {"creator_token": "wrong"})[0], 403)
+        self.assertEqual(self.b.request("POST", f"/api/links/{lid}/cancel", {})[0], 403)
+        status, body = self.b.request("POST", f"/api/links/{lid}/cancel",
+                                      {"creator_token": token})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "Cancelled")
+        # Invoice minting on a cancelled link is 410 even with no node.
+        self.assertEqual(self.b.request("POST", f"/api/links/{lid}/invoice")[0], 410)
+
+    def test_methods_and_static(self):
+        self.assertEqual(self.b.request("PUT", "/api/links", {})[0], 405)
+        self.assertEqual(self.b.request("DELETE", "/api/links/abc")[0], 405)
+        status, body = self.b.request("HEAD", "/")
+        self.assertEqual((status, body), (200, {}))
+        status, body = self.b.request("HEAD", "/health")
+        self.assertEqual((status, body), (200, {}))
+        status, body = self.b.request("GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("FiberGate", body["_text"])
+        self.assertEqual(self.b.request("GET", "/backend.py")[0], 404)
+
+    def test_dashboard_shape(self):
+        status, body = self.b.request("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertIn("links", body)
+        self.assertIn("paid_count", body)
+        self.assertIn("total_earned_shannons", body)
+
+
+# ---------------- mock fnn node (paid flow) ----------------
+class MockNodeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.b = _backend_mock
+
+    def test_health_ok_with_pubkey(self):
+        status, body = self.b.request("GET", "/health")
+        self.assertEqual((status, body["ok"], body["fnn_pubkey"]),
+                         (200, True, "02mockpubkey"))
+
+    def test_mint_pay_unlock_flow_and_cross_link_guard(self):
+        link = self.b.create_link(title="Mock Paid",
+                                  content="TOP-SECRET-MOCK-CONTENT",
+                                  price=100000000)
+        lid = link["id"]
+        status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+
+        status, _ = self.b.request("GET", f"/api/links/{lid}/content?ph={ph}")
+        self.assertEqual(status, 402)  # not paid yet
+
+        deadline = time.time() + 10
+        paid = False
+        while time.time() < deadline:
+            status, st = self.b.request("GET", f"/api/links/{lid}/status?ph={ph}")
+            if st.get("status") in ("Paid", "Settled"):
+                paid = True
+                break
+            time.sleep(0.25)
+        self.assertTrue(paid, f"invoice never became Paid (last: {st})")
+
+        status, body = self.b.request("GET", f"/api/links/{lid}/content?ph={ph}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["content"], "TOP-SECRET-MOCK-CONTENT")
+
+        # The same payment_hash must not unlock a different link.
+        other = self.b.create_link(title="Other", content="other-secret")
+        self.assertEqual(self.b.request(
+            "GET", f"/api/links/{other['id']}/content?ph={ph}")[0], 404)
+
+        status, dash = self.b.request("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(dash["paid_count"], 1)
+        self.assertGreaterEqual(dash["total_earned_shannons"], 100000000)
+
+
+# ---------------- startup errors ----------------
+class StartupTests(unittest.TestCase):
+    def _run_bad_env(self, port_value):
+        env = dict(os.environ, FIBERGATE_PORT=str(port_value))
+        return subprocess.run([sys.executable, str(BACKEND)], env=env,
+                              capture_output=True, text=True, timeout=15)
+
+    def test_non_integer_port_fails_friendly(self):
+        p = self._run_bad_env("notaport")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("FIBERGATE_PORT", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_out_of_range_port_fails_friendly(self):
+        p = self._run_bad_env("99999")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("FIBERGATE_PORT", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_port_conflict_fails_friendly(self):
+        env = dict(os.environ, FIBERGATE_PORT=str(_backend_no_node.port),
+                   FIBERGATE_DB=os.path.join(_backend_no_node.tmp.name, "x.db"))
+        p = subprocess.run([sys.executable, str(BACKEND)], env=env,
+                           capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("already in use", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

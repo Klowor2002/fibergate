@@ -30,6 +30,8 @@ Endpoints (all JSON):
   GET  /api/links/<id>                 public meta (no content, no hashes)
   POST /api/links/<id>/invoice         -> 201 {invoice_address, payment_hash,
                                                status, expires_in_seconds}
+                                       -> 502 when the fnn node is unreachable
+                                          (link creation/dashboard still work)
   GET  /api/links/<id>/status?ph=...   {status, paid_at} (live refresh)
   GET  /api/links/<id>/content?ph=...  content iff that invoice paid
   GET  /api/dashboard                  {links, paid_count, total_earned_shannons}
@@ -45,8 +47,10 @@ import mimetypes
 import os
 import secrets
 import sqlite3
+import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -54,7 +58,39 @@ from urllib.parse import urlparse, parse_qs
 HERE = os.path.dirname(os.path.abspath(__file__))
 FNN_RPC_URL = os.environ.get("FNN_RPC_URL", "http://127.0.0.1:8227")
 CURRENCY = os.environ.get("FIBERGATE_CURRENCY", "Fibt")
-PORT = int(os.environ.get("FIBERGATE_PORT", "8080"))
+try:
+    PORT = int(os.environ.get("FIBERGATE_PORT", "8080"))
+except ValueError:
+    sys.exit(f"error: FIBERGATE_PORT="
+             f"{os.environ.get('FIBERGATE_PORT')!r} is not an integer — "
+             f"e.g. FIBERGATE_PORT=8081 python3 backend.py")
+if not 1 <= PORT <= 65535:
+    sys.exit(f"error: FIBERGATE_PORT={PORT} out of range (1-65535) — "
+             f"pick another port, e.g. FIBERGATE_PORT=8081")
+
+
+class FnnUnavailable(Exception):
+    """The fnn node could not be reached at all (down / wrong URL)."""
+
+    def __init__(self, detail):
+        super().__init__(f"fnn unreachable at {FNN_RPC_URL}: {detail}")
+        self.detail = detail
+
+
+class FnnError(Exception):
+    """The fnn node answered, but with an RPC error or malformed result."""
+
+    def __init__(self, detail):
+        super().__init__(detail)
+        self.detail = detail
+
+
+class BodyTooLarge(ValueError):
+    pass
+
+
+class BodyInvalid(ValueError):
+    pass
 DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
 INVOICE_EXPIRY_SECONDS = 3600
 WATCH_INTERVAL_SECONDS = 10
@@ -73,15 +109,28 @@ MAX_PRICE_SHANNONS = 10_000 * 10**8  # 10,000 CKB
 
 
 # ---------- fnn JSON-RPC client ----------
-def fnn_rpc(method, params):
+def fnn_rpc(method, params, timeout=30):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                        "params": params}).encode()
     req = urllib.request.Request(FNN_RPC_URL, data=body,
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.load(resp)
-    if "error" in payload:
-        raise RuntimeError(f"fnn {method} error: {payload['error']}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.URLError as e:
+        # e.reason is the short cause ("Connection refused", ...); never
+        # surface the raw "<urlopen error ...>" text to API clients.
+        raise FnnUnavailable(str(getattr(e, "reason", e))) from e
+    except (OSError, TimeoutError) as e:
+        raise FnnUnavailable(str(e) or "request timed out") from e
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        raise FnnError(f"fnn {method} returned a non-JSON response")
+    if not isinstance(payload, dict) or "result" not in payload:
+        raise FnnError(f"fnn {method} error: {payload.get('error')}"
+                       if isinstance(payload, dict) else
+                       f"fnn {method} returned a malformed response")
     return payload["result"]
 
 
@@ -92,7 +141,11 @@ def fnn_new_invoice(amount_shannons, description):
         "description": description,
         "expiry": hex(INVOICE_EXPIRY_SECONDS),
     }])
-    return result["invoice_address"], result["invoice"]["data"]["payment_hash"]
+    try:
+        return (result["invoice_address"],
+                result["invoice"]["data"]["payment_hash"])
+    except (KeyError, TypeError) as e:
+        raise FnnError(f"fnn new_invoice returned an unexpected shape: {e}")
 
 
 def fnn_get_invoice(payment_hash):
@@ -223,12 +276,32 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise BodyInvalid("invalid Content-Length header")
         if length <= 0:
             return {}
         if length > MAX_BODY_BYTES:
-            raise ValueError("body too large")
-        return json.loads(self.rfile.read(length) or b"{}")
+            raise BodyTooLarge("body too large")
+        try:
+            return json.loads(self.rfile.read(length) or b"{}")
+        except ValueError:
+            raise BodyInvalid("request body is not valid JSON")
+
+    def _health_payload(self):
+        try:
+            info = fnn_rpc("node_info", [], timeout=5)
+            pubkey = info.get("pubkey") if isinstance(info, dict) else None
+            return {"ok": True, "fnn_pubkey": pubkey, "currency": CURRENCY}
+        except FnnUnavailable as e:
+            return {"ok": False,
+                    "fnn_error": f"fnn unreachable at {FNN_RPC_URL} "
+                                 f"({e.detail})",
+                    "currency": CURRENCY}
+        except FnnError as e:
+            return {"ok": False, "fnn_error": e.detail,
+                    "currency": CURRENCY}
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -254,14 +327,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                     return
             if parsed.path == "/health":
-                try:
-                    info = fnn_rpc("node_info", [])
-                    self._send(200, {"ok": True,
-                                     "fnn_pubkey": info.get("pubkey"),
-                                     "currency": CURRENCY})
-                except Exception as e:
-                    self._send(200, {"ok": False, "fnn_error": str(e),
-                                     "currency": CURRENCY})
+                # Always 200: the backend itself is up even when fnn is
+                # not; ok/fnn_error say which. Safe for judge smoke checks.
+                self._send(200, self._health_payload())
                 return
             if parsed.path == "/api/dashboard":
                 with DB_LOCK:
@@ -325,8 +393,59 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, out)
                 return
             self._send(404, {"error": "not found"})
+        except FnnUnavailable as e:
+            self._send(502, {"error": "Fiber node unreachable",
+                             "fnn_error": str(e)})
+        except FnnError as e:
+            self._send(502, {"error": str(e)})
         except Exception as e:
             self._send(500, {"error": str(e)})
+
+    def do_HEAD(self):
+        # Headers-only twin of GET for health checks (curl -I, uptime
+        # probes). Static files and /health handled; bodies never sent.
+        parsed = urlparse(self.path)
+        parts = [p for p in parsed.path.split("/") if p]
+        try:
+            if parsed.path == "/health":
+                data = json.dumps(self._health_payload()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                return
+            if parsed.path == "/" or parsed.path.startswith("/l/") \
+                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
+                                                         "style.css")):
+                fname = "index.html" if parsed.path in ("/",) \
+                    or parsed.path.startswith("/l/") else parts[0]
+                fpath = os.path.join(HERE, "frontend", fname)
+                if os.path.isfile(fpath):
+                    self.send_response(200)
+                    self.send_header("Content-Type",
+                                     mimetypes.guess_type(fname)[0]
+                                     or "application/octet-stream")
+                    self.send_header("Content-Length",
+                                     str(os.path.getsize(fpath)))
+                    self.end_headers()
+                    return
+            data = json.dumps({"error": "not found"}).encode()
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+        except Exception:
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def _method_not_allowed(self):
+        self._send(405, {"error": "method not allowed"})
+
+    do_PUT = _method_not_allowed
+    do_DELETE = _method_not_allowed
+    do_PATCH = _method_not_allowed
+    do_OPTIONS = _method_not_allowed
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -348,18 +467,32 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(400, {"error": "price_shannons must be a positive "
                                               "integer <= 1000000000000"})
                     return
-                link_id = secrets.token_urlsafe(6)
                 creator_token = secrets.token_urlsafe(24)
                 now = int(time.time())
-                with DB_LOCK:
-                    DB.execute(
-                        "INSERT INTO links (id, title, content, price_shannons,"
-                        " status, creator_token, created_at)"
-                        " VALUES (?,?,?,?, 'Active', ?, ?)",
-                        (link_id, title, content, price, creator_token, now))
-                    DB.commit()
-                    row = DB.execute("SELECT * FROM links WHERE id=?",
-                                     (link_id,)).fetchone()
+                row = None
+                # 8-char ids: retry on the (rare) primary-key collision
+                # instead of failing the create with a 500.
+                for _ in range(5):
+                    link_id = secrets.token_urlsafe(6)
+                    try:
+                        with DB_LOCK:
+                            DB.execute(
+                                "INSERT INTO links (id, title, content,"
+                                " price_shannons, status, creator_token,"
+                                " created_at) VALUES (?,?,?,?, 'Active',"
+                                " ?, ?)",
+                                (link_id, title, content, price,
+                                 creator_token, now))
+                            DB.commit()
+                    except sqlite3.IntegrityError:
+                        continue
+                    with DB_LOCK:
+                        row = DB.execute("SELECT * FROM links WHERE id=?",
+                                         (link_id,)).fetchone()
+                    break
+                if row is None:
+                    self._send(500, {"error": "could not allocate a link id"})
+                    return
                 out = link_to_public(row)
                 out["url"] = f"/l/{link_id}"
                 # Shown ONCE to the creator; required to cancel the link.
@@ -385,8 +518,23 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(429, {"error": "too many open invoices for "
                                               "this link; retry shortly"})
                     return
-                invoice_address, payment_hash = fnn_new_invoice(
-                    row["price_shannons"], f"FiberGate: {row['title'][:120]}")
+                try:
+                    invoice_address, payment_hash = fnn_new_invoice(
+                        row["price_shannons"],
+                        f"FiberGate: {row['title'][:120]}")
+                except FnnUnavailable as e:
+                    self._send(502, {
+                        "error": f"Fiber node unreachable at {FNN_RPC_URL} "
+                                 f"— start the fnn node (see README) and "
+                                 f"retry. Creating links and the dashboard "
+                                 f"still work without it.",
+                        "detail": e.detail})
+                    return
+                except FnnError as e:
+                    self._send(502, {
+                        "error": "Fiber node could not mint an invoice",
+                        "detail": e.detail})
+                    return
                 now = int(time.time())
                 with DB_LOCK:
                     DB.execute(
@@ -438,15 +586,35 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, link_to_public(row))
                 return
             self._send(404, {"error": "not found"})
-        except ValueError as e:
+        except BodyTooLarge as e:
             self._send(413, {"error": str(e)})
+        except BodyInvalid as e:
+            self._send(400, {"error": str(e)})
+        except FnnUnavailable as e:
+            self._send(502, {"error": "Fiber node unreachable",
+                             "fnn_error": str(e)})
+        except FnnError as e:
+            self._send(502, {"error": str(e)})
         except Exception as e:
             self._send(500, {"error": str(e)})
 
 
 if __name__ == "__main__":
     threading.Thread(target=watch_loop, daemon=True).start()
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        sys.exit(f"error: cannot bind 127.0.0.1:{PORT} ({e}) — port "
+                 f"already in use? Stop the other process or retry with "
+                 f"e.g. FIBERGATE_PORT=8081")
     print(f"FiberGate backend on http://127.0.0.1:{PORT} "
           f"(fnn {FNN_RPC_URL}, currency {CURRENCY})", flush=True)
+    try:
+        fnn_rpc("node_info", [], timeout=2)
+    except Exception:
+        print(f"Warning: Fiber node not reachable at {FNN_RPC_URL} — the "
+              f"UI, link creation and dashboard still work; minting buyer "
+              f"invoices needs the node. See README 'Run it (testnet)' "
+              f"and 'Judge quickstart'. GET /health reports ok:false.",
+              flush=True)
     server.serve_forever()
