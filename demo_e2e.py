@@ -140,9 +140,25 @@ def main():
     code, st = http("GET", f"{BACKEND}/api/links/{lid}/content?ph={ph}")
     log(f"content before pay -> {code} (expect 402)")
 
-    rc, pay, out = cli(BUYER, "payment", "send_payment",
-                       "--invoice", inv["invoice_address"], timeout=180)
-    log(f"send_payment rc={rc} {json.dumps(pay)[:600] if pay else out[:600]}")
+    # Private loopback channel is not in the gossip graph, so plain
+    # send_payment route-building sees max outbound liquidity 0
+    # (proven 2026-12-12). Build the explicit 1-hop router and pay
+    # with it instead.
+    outpoint = ch.get("channel_outpoint")
+    hops = json.dumps([{"pubkey": SELLER_PUBKEY,
+                        "channel_outpoint": outpoint}])
+    rc, router, out = cli(BUYER, "payment", "build_router",
+                          "--amount", "100000000", "--hops-info", hops,
+                          timeout=60)
+    log(f"build_router rc={rc} {json.dumps(router)[:400] if router else out[:400]}")
+    if not router:
+        return 3
+    rc, pay, out = cli(BUYER, "payment", "send_payment_with_router",
+                       "--invoice", inv["invoice_address"],
+                       "--router", json.dumps(router["router_hops"]),
+                       timeout=180)
+    log(f"send_payment_with_router rc={rc} "
+        f"{json.dumps(pay)[:600] if pay else out[:600]}")
 
     status = None
     for i in range(30):
