@@ -32,6 +32,7 @@ class _MockFnn(BaseHTTPRequestHandler):
     created = {}  # payment_hash -> epoch created
     counter = 0
     lock = threading.Lock()
+    get_invoice_delay = 0  # test hook: stall get_invoice (race tests)
 
     def log_message(self, *args):
         pass
@@ -51,6 +52,8 @@ class _MockFnn(BaseHTTPRequestHandler):
             result = {"invoice_address": "fibt1mock" + ph[2:14],
                       "invoice": {"data": {"payment_hash": ph}}}
         elif method == "get_invoice":
+            if _MockFnn.get_invoice_delay:
+                time.sleep(_MockFnn.get_invoice_delay)
             ph = params[0]["payment_hash"]
             age = time.time() - _MockFnn.created.get(ph, time.time())
             result = {"payment_hash": ph,
@@ -387,6 +390,42 @@ class MockNodeTests(unittest.TestCase):
         self.assertEqual((status, body.get("status")), (200, "Cancelled"))
         status, body = self.b.request(
             "GET", f"/api/links/{lid}/content?ph={ph}")
+        self.assertEqual(status, 410)
+        self.assertNotIn("content", body)
+
+    def test_cancel_gate_rechecks_link_after_refresh(self):
+        # Interleaving regression: the content request loads the link
+        # Active, stalls inside the invoice-refresh RPC, and the creator
+        # cancels in between. When the refresh returns Paid, the gate
+        # must re-check lifecycle — the pre-refresh row would serve it.
+        link = self.b.create_link(title="CancelRace",
+                                  content="RACE-SECRET",
+                                  price=100000000)
+        lid, token = link["id"], link["creator_token"]
+        status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        result = {}
+
+        def fetch():
+            result["r"] = self.b.request(
+                "GET", f"/api/links/{lid}/content?ph={ph}")
+
+        _MockFnn.get_invoice_delay = 1.5
+        t = threading.Thread(target=fetch, daemon=True)
+        try:
+            t.start()
+            time.sleep(0.3)  # request is inside the stalled refresh RPC
+            status, body = self.b.request(
+                "POST", f"/api/links/{lid}/cancel",
+                {"creator_token": token})
+            self.assertEqual((status, body.get("status")),
+                             (200, "Cancelled"))
+            t.join(timeout=10)
+        finally:
+            _MockFnn.get_invoice_delay = 0
+        self.assertFalse(t.is_alive())
+        status, body = result["r"]
         self.assertEqual(status, 410)
         self.assertNotIn("content", body)
 
