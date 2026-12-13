@@ -288,12 +288,54 @@ class NoNodeTests(unittest.TestCase):
         self.assertIn("FiberGate", body["_text"])
         self.assertEqual(self.b.request("GET", "/backend.py")[0], 404)
 
+    def test_paywall_route_shape(self):
+        # The frontend paywall regex matches only /l/<id> with an optional
+        # trailing slash. Deeper paths must 404, not serve index.html
+        # (which would show the create form at a paywall URL).
+        link = self.b.create_link()
+        lid = link["id"]
+        self.assertEqual(self.b.request("GET", f"/l/{lid}")[0], 200)
+        self.assertEqual(self.b.request("GET", f"/l/{lid}/")[0], 200)
+        self.assertEqual(self.b.request("GET", f"/l/{lid}/extra")[0], 404)
+        self.assertEqual(self.b.request("HEAD", f"/l/{lid}/extra")[0], 404)
+        self.assertEqual(self.b.request("GET", "/l/")[0], 404)
+        self.assertEqual(self.b.request("GET", "/l")[0], 404)
+
     def test_dashboard_shape(self):
         status, body = self.b.request("GET", "/api/dashboard")
         self.assertEqual(status, 200)
         self.assertIn("links", body)
         self.assertIn("paid_count", body)
         self.assertIn("total_earned_shannons", body)
+
+
+# ---------------- malformed FNN_RPC_URL ----------------
+class MalformedFnnUrlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.b = Backend("not-a-url")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.stop()
+
+    def test_health_still_200_ok_false(self):
+        # README promises /health is always 200 with ok:false when fnn is
+        # unreachable; a malformed URL must not turn it into a 500 that
+        # leaks the raw urllib error.
+        status, body = self.b.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertIn("unreachable", body["fnn_error"])
+        self.assertNotIn("unknown url type", json.dumps(body))
+
+    def test_invoice_friendly_502(self):
+        link = self.b.create_link()
+        status, body = self.b.request(
+            "POST", f"/api/links/{link['id']}/invoice")
+        self.assertEqual(status, 502)
+        self.assertIn("Fiber node unreachable", body["error"])
+        self.assertNotIn("unknown url type", json.dumps(body))
 
 
 # ---------------- mock fnn node (paid flow) ----------------
@@ -371,6 +413,57 @@ class StartupTests(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("already in use", p.stderr)
         self.assertNotIn("Traceback", p.stderr)
+
+    def test_db_path_is_directory_fails_friendly(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, FIBERGATE_PORT=str(free_port()),
+                       FIBERGATE_DB=td)
+            p = subprocess.run([sys.executable, str(BACKEND)], env=env,
+                               capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("FIBERGATE_DB", p.stderr)
+            self.assertNotIn("Traceback", p.stderr)
+
+    def test_bare_db_filename_boots(self):
+        # FIBERGATE_DB with no directory component is a legitimate
+        # cwd-relative path; it must boot, not crash in makedirs("").
+        with tempfile.TemporaryDirectory() as td:
+            port = free_port()
+            env = dict(os.environ, FIBERGATE_PORT=str(port),
+                       FIBERGATE_DB="bare.db",
+                       FNN_RPC_URL=f"http://127.0.0.1:{free_port()}")
+            proc = subprocess.Popen([sys.executable, str(BACKEND)], env=env,
+                                    cwd=td, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True)
+            try:
+                deadline = time.time() + 10
+                booted = False
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        conn = http.client.HTTPConnection(
+                            "127.0.0.1", port, timeout=2)
+                        conn.request("GET", "/health")
+                        resp = conn.getresponse()
+                        resp.read()
+                        conn.close()
+                        if resp.status == 200:
+                            booted = True
+                            break
+                    except OSError:
+                        time.sleep(0.1)
+                self.assertTrue(
+                    booted,
+                    f"backend with bare FIBERGATE_DB did not boot "
+                    f"(rc={proc.poll()})")
+                self.assertTrue(os.path.isfile(os.path.join(td, "bare.db")))
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
 
 
 if __name__ == "__main__":

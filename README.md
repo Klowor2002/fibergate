@@ -99,12 +99,22 @@ needed):
 python3 -m unittest discover -s tests -v
 ```
 
+CI runs the same suite on every push and pull request
+(`.github/workflows/tests.yml`, Python 3.9 + 3.12).
+
 ## Troubleshooting
 
 - **"port already in use" / address-bind error** — something else holds
   8080. Run `FIBERGATE_PORT=8081 python3 backend.py` and browse
   `http://127.0.0.1:8081`. A non-numeric/out-of-range `FIBERGATE_PORT`
   exits immediately with a hint like this instead of a traceback.
+- **Backend exits naming `FIBERGATE_DB`, or `/health` says fnn
+  unreachable at a URL that looks wrong** — `FIBERGATE_DB` must point at
+  a writable file path (a bare filename like `fibergate.db` works; a
+  directory does not), and `FNN_RPC_URL` must be a full URL such as
+  `http://127.0.0.1:8227`. Both fail friendly: startup exits with a
+  one-line hint instead of a traceback, and a bad RPC URL makes
+  `/health` report `ok: false` instead of erroring.
 - **Page loads blank / shows the create form from a `/l/<id>` link, or
   assets 404** — browse via the backend (`http://127.0.0.1:8080/...`),
   never open `app/frontend/index.html` as a `file://` page (asset URLs
