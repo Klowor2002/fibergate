@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ class _MockFnn(BaseHTTPRequestHandler):
     counter = 0
     lock = threading.Lock()
     get_invoice_delay = 0  # test hook: stall get_invoice (race tests)
+    never_paid = False  # test hook: keep invoices Open (cap tests)
 
     def log_message(self, *args):
         pass
@@ -57,7 +59,8 @@ class _MockFnn(BaseHTTPRequestHandler):
             ph = params[0]["payment_hash"]
             age = time.time() - _MockFnn.created.get(ph, time.time())
             result = {"payment_hash": ph,
-                      "status": "Paid" if age > PAID_AFTER_SECONDS else "Open"}
+                      "status": "Open" if _MockFnn.never_paid else
+                      ("Paid" if age > PAID_AFTER_SECONDS else "Open")}
         elif method == "cancel_invoice":
             result = {"status": "Cancelled"}
         else:
@@ -235,6 +238,23 @@ class NoNodeTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("JSON", body["error"])
 
+    def test_non_object_json_is_400(self):
+        # Valid JSON that is not an object must be a friendly 400 on
+        # both body-reading routes, never a 500 leaking AttributeError
+        # text ("'list' object has no attribute 'get'").
+        for raw in (b"[]", b'"x"', b"123", b"null", b"true"):
+            with self.subTest(route="create", raw=raw):
+                status, body = self.b.request("POST", "/api/links", raw=raw)
+                self.assertEqual(status, 400, (raw, status, body))
+                self.assertIn("object", body["error"])
+        link = self.b.create_link()
+        for raw in (b"[]", b'"x"'):
+            with self.subTest(route="cancel", raw=raw):
+                status, body = self.b.request(
+                    "POST", f"/api/links/{link['id']}/cancel", raw=raw)
+                self.assertEqual(status, 400, (raw, status, body))
+                self.assertIn("object", body["error"])
+
     def test_oversized_body_is_413(self):
         raw = json.dumps({"title": "A" * 300000, "content": "x",
                           "price_shannons": 100}).encode()
@@ -303,7 +323,9 @@ class NoNodeTests(unittest.TestCase):
         # Deeper paths are not paywall URLs (frontend regex matches only
         # /l/<id> with optional trailing slash): 404, not the create form.
         self.assertEqual(self.b.request("GET", f"/l/{lid}/extra")[0], 404)
+        self.assertEqual(self.b.request("HEAD", f"/l/{lid}/extra")[0], 404)
         self.assertEqual(self.b.request("GET", "/l/")[0], 404)
+        self.assertEqual(self.b.request("GET", "/l")[0], 404)
 
     def test_dashboard_shape(self):
         status, body = self.b.request("GET", "/api/dashboard")
@@ -428,6 +450,66 @@ class MockNodeTests(unittest.TestCase):
         status, body = result["r"]
         self.assertEqual(status, 410)
         self.assertNotIn("content", body)
+
+    def test_open_invoice_cap_expires_stale_invoices(self):
+        # Regression: the mint cap counted DB 'Open' rows forever, so
+        # 50 abandoned mints 429'd the link permanently even after the
+        # 3600s invoice expiry ("retry shortly" never became true).
+        # Stale Open invoices must stop counting at mint time.
+        link = self.b.create_link(title="CapExpiry", content="cap-secret")
+        lid = link["id"]
+        _MockFnn.never_paid = True
+        try:
+            for _ in range(50):
+                status, inv = self.b.request(
+                    "POST", f"/api/links/{lid}/invoice")
+                self.assertEqual(status, 201, inv)
+            status, body = self.b.request(
+                "POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 429, body)
+            # Backdate the mock invoices past the 3600s expiry.
+            db_path = os.path.join(self.b.tmp.name, "test.db")
+            conn = sqlite3.connect(db_path, timeout=10)
+            try:
+                conn.execute(
+                    "UPDATE invoices SET created_at = created_at - 7200 "
+                    "WHERE link_id=?", (lid,))
+                conn.commit()
+            finally:
+                conn.close()
+            status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 201, inv)
+        finally:
+            _MockFnn.never_paid = False
+
+
+# ---------------- malformed FNN_RPC_URL ----------------
+class MalformedFnnUrlTests(unittest.TestCase):
+    # Ported from the ckboost-package-audit branch (PR #2): a scheme-less
+    # RPC URL must not turn /health into a 500 leaking the raw urllib
+    # error. (EdgeConfigTests covers the "://bad" spelling.)
+    @classmethod
+    def setUpClass(cls):
+        cls.b = Backend("not-a-url")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.b.stop()
+
+    def test_health_still_200_ok_false(self):
+        status, body = self.b.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertFalse(body["ok"])
+        self.assertIn("unreachable", body["fnn_error"])
+        self.assertNotIn("unknown url type", json.dumps(body))
+
+    def test_invoice_friendly_502(self):
+        link = self.b.create_link()
+        status, body = self.b.request(
+            "POST", f"/api/links/{link['id']}/invoice")
+        self.assertEqual(status, 502)
+        self.assertIn("Fiber node unreachable", body["error"])
+        self.assertNotIn("unknown url type", json.dumps(body))
 
 
 # ---------------- judge edge config ----------------

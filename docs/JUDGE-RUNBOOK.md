@@ -65,7 +65,7 @@ Expected:
 
   ```text
   ----------------------------------------------------------------------
-  Ran 24 tests in <seconds>s
+  Ran 29 tests in <seconds>s
 
   OK
   ```
@@ -75,7 +75,9 @@ Expected:
   (the cold-judge case) and once against an in-process mock fnn — plus
   edge-config tests (bare `FIBERGATE_DB` filename, empty
   `FIBERGATE_DB`, malformed `FNN_RPC_URL`, DB-path-is-a-directory)
-  and startup-error tests.
+  and startup-error tests. GitHub Actions
+  (`.github/workflows/tests.yml`) runs the same discover command on
+  push/pull request under Python 3.12 and 3.13.
 
 What the suite proves without any real node or funds:
 
@@ -289,9 +291,10 @@ environment variables only.
 - **Loopback demo, not a hosted service:** binds `127.0.0.1` only, no
   TLS, no accounts/sessions/auth beyond the per-link creator token.
   Anyone who can reach the loopback port (or your tunnel) can use the
-  API. There is no deployment config (e.g. Vercel) in this repo, and
-  no CI workflow on the default branch at the audit snapshot — §1's
-  unittest command is the authoritative check.
+  API. There is no deployment config (e.g. Vercel) in this repo.
+  GitHub Actions runs §1's unittest command on push/pull request
+  (Python 3.12/3.13, `.github/workflows/tests.yml`); running it
+  locally remains the authoritative cold-clone check.
 - **Plaintext storage:** link content and creator tokens sit in the
   local SQLite file; invoice rows are kept after payment. Protect the
   DB file like a secret. Cancelling a link requires its creator token
@@ -304,7 +307,9 @@ environment variables only.
   3600-second expiry (`expires_in_seconds` in the mint response).
 - **Caps (by design):** title ≤ 200 chars, content ≤ 100,000 chars,
   price a positive integer ≤ 10,000 CKB (booleans rejected), body
-  ≤ 256 KB (`413` beyond), ≤ 50 open invoices per link (`429` beyond).
+  ≤ 256 KB (`413` beyond), ≤ 50 open invoices per link (`429` beyond;
+  invoices past their 3600s mint expiry stop counting at the next
+  mint).
   A background watcher polls open invoices every 10 s; the paywall
   polls every 5 s and refreshes status live.
 - **Maintainer-coupled demo script:** `demo_e2e.py` assumes the

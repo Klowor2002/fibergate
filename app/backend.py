@@ -308,9 +308,12 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             raise BodyTooLarge("body too large")
         try:
-            return json.loads(self.rfile.read(length) or b"{}")
+            parsed = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             raise BodyInvalid("request body is not valid JSON")
+        if not isinstance(parsed, dict):
+            raise BodyInvalid("request body must be a JSON object")
+        return parsed
 
     def _health_payload(self):
         try:
@@ -570,6 +573,18 @@ class Handler(BaseHTTPRequestHandler):
                                      "status": row["status"]})
                     return
                 with DB_LOCK:
+                    # Expire abandoned invoices past their mint expiry
+                    # before counting: DB 'Open' rows are otherwise only
+                    # cleared by a watcher refresh or cancel, so 50
+                    # abandoned mints would 429 the link forever even
+                    # after every invoice has expired ("retry shortly"
+                    # must become true once the expiry has passed).
+                    DB.execute(
+                        "UPDATE invoices SET status='Expired' "
+                        "WHERE link_id=? AND status='Open' "
+                        "AND created_at<=?",
+                        (link_id, int(time.time()) - INVOICE_EXPIRY_SECONDS))
+                    DB.commit()
                     open_n = DB.execute(
                         "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
                         "AND status='Open'", (link_id,)).fetchone()["n"]

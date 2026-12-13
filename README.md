@@ -105,6 +105,9 @@ needed):
 python3 -m unittest discover -s tests -v
 ```
 
+GitHub Actions runs the same suite on push and pull requests
+(Python 3.12 and 3.13; see `.github/workflows/tests.yml`).
+
 ## Troubleshooting
 
 - **"port already in use" / address-bind error** — something else holds
@@ -147,16 +150,18 @@ python3 -m unittest discover -s tests -v
   link's open invoices on the node.
 - Input caps: title ≤ 200 chars, content ≤ 100 k chars, price a positive
   integer ≤ 10,000 CKB (booleans rejected), request body ≤ 256 KB,
-  ≤ 50 open invoices per link.
+  ≤ 50 open invoices per link (invoices past their 3600s mint expiry
+  stop counting toward the cap).
 - All SQL parameterized; static file serving is a fixed whitelist.
 - Node failures are mapped, not leaked: invoice minting with fnn
   unreachable → `502` with a plain-English `error` only (no raw
   socket/urllib `detail` field to clients; the operator diagnostic
   reason appears only in `GET /health`'s `fnn_error` on this
-  loopback-bound service); malformed JSON → `400`, oversized
-  body → `413`.
+  loopback-bound service); malformed or non-object JSON → `400`,
+  oversized body → `413`.
 
 ## Status
 
 Testnet demo. No real funds anywhere. Built solo for the hackathon window
-(4–18 Dec 2026).
+(4–18 Dec 2026). Recording script for the demo video:
+[`docs/DEMO-VIDEO-SCRIPT.md`](docs/DEMO-VIDEO-SCRIPT.md).
