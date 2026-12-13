@@ -422,6 +422,18 @@ class EdgeConfigTests(unittest.TestCase):
         self.assertFalse(body["ok"])
         self.assertIn("invalid URL", body["fnn_error"])
 
+    def test_empty_db_fails_friendly(self):
+        # FIBERGATE_DB="" must not silently use sqlite's temporary
+        # database (data would vanish on restart): friendly exit.
+        env = dict(os.environ, FIBERGATE_PORT=str(free_port()),
+                   FIBERGATE_DB="")
+        p = subprocess.run([sys.executable, str(BACKEND)], env=env,
+                           capture_output=True, text=True, timeout=15)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("FIBERGATE_DB is empty", out)
+        self.assertNotIn("Traceback", out)
+
     def test_db_directory_path_fails_friendly(self):
         env = dict(os.environ, FIBERGATE_PORT=str(free_port()),
                    FIBERGATE_DB=self.tmp.name)

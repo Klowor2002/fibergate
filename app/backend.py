@@ -92,6 +92,13 @@ class BodyTooLarge(ValueError):
 class BodyInvalid(ValueError):
     pass
 DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
+if not DB_PATH:
+    # sqlite3.connect("") is a temporary database deleted on close:
+    # links/tokens/invoices would silently vanish on restart. Fail
+    # friendly instead (unset the variable to use the default path).
+    sys.exit("error: FIBERGATE_DB is empty — point it at a writable "
+             "file path, e.g. FIBERGATE_DB=app/data/fibergate.db "
+             "(or unset it to use that default)")
 INVOICE_EXPIRY_SECONDS = 3600
 WATCH_INTERVAL_SECONDS = 10
 MAX_BODY_BYTES = 256 * 1024
