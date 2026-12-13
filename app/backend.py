@@ -414,6 +414,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {"id": link_id, "status": inv["status"],
                                      "paid_at": inv["paid_at"]})
                     return
+                if row["status"] != "Active":
+                    self._send(410, {"error": "link is not active",
+                                     "status": row["status"]})
+                    return
                 if inv["status"] not in PAID_STATUSES:
                     self._send(402, {"error": "not paid",
                                      "status": inv["status"]})

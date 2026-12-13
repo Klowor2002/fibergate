@@ -357,6 +357,39 @@ class MockNodeTests(unittest.TestCase):
         self.assertGreaterEqual(dash["paid_count"], 1)
         self.assertGreaterEqual(dash["total_earned_shannons"], 100000000)
 
+    def test_cancelled_link_content_gate(self):
+        # Regression: creator-cancel must revoke content even for an
+        # already-Paid invoice on the direct API path (the UI already
+        # hides cancelled links; mint on a cancelled link is 410).
+        link = self.b.create_link(title="CancelGate",
+                                  content="CANCEL-GATE-SECRET",
+                                  price=100000000)
+        lid, token = link["id"], link["creator_token"]
+        status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        deadline = time.time() + 10
+        paid = False
+        while time.time() < deadline:
+            status, st = self.b.request(
+                "GET", f"/api/links/{lid}/status?ph={ph}")
+            if st.get("status") in ("Paid", "Settled"):
+                paid = True
+                break
+            time.sleep(0.25)
+        self.assertTrue(paid, f"invoice never became Paid (last: {st})")
+        status, body = self.b.request(
+            "GET", f"/api/links/{lid}/content?ph={ph}")
+        self.assertEqual((status, body.get("content")),
+                         (200, "CANCEL-GATE-SECRET"))
+        status, body = self.b.request("POST", f"/api/links/{lid}/cancel",
+                                      {"creator_token": token})
+        self.assertEqual((status, body.get("status")), (200, "Cancelled"))
+        status, body = self.b.request(
+            "GET", f"/api/links/{lid}/content?ph={ph}")
+        self.assertEqual(status, 410)
+        self.assertNotIn("content", body)
+
 
 # ---------------- judge edge config ----------------
 class EdgeConfigTests(unittest.TestCase):
