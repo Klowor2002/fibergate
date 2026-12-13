@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+*.db
+.env
 app/data/
 demo-evidence.log
 node/

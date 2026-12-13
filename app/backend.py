@@ -112,11 +112,17 @@ MAX_PRICE_SHANNONS = 10_000 * 10**8  # 10,000 CKB
 def fnn_rpc(method, params, timeout=30):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                        "params": params}).encode()
-    req = urllib.request.Request(FNN_RPC_URL, data=body,
-                                 headers={"Content-Type": "application/json"})
     try:
+        req = urllib.request.Request(FNN_RPC_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
+    except ValueError as e:
+        # Malformed FNN_RPC_URL (e.g. no scheme) raises ValueError, not
+        # URLError. Map it like an unreachable node so /health stays a
+        # friendly ok:false instead of a 500 leaking the raw error.
+        raise FnnUnavailable(
+            "invalid URL (expected e.g. http://127.0.0.1:8227)") from e
     except urllib.error.URLError as e:
         # e.reason is the short cause ("Connection refused", ...); never
         # surface the raw "<urlopen error ...>" text to API clients.
@@ -158,7 +164,9 @@ def fnn_cancel_invoice(payment_hash):
 
 # ---------- store ----------
 def db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS links (
@@ -205,7 +213,12 @@ def db():
     return conn
 
 
-DB = db()
+try:
+    DB = db()
+except (OSError, sqlite3.Error) as e:
+    sys.exit(f"error: cannot open FIBERGATE_DB={DB_PATH!r} ({e}) — "
+             f"point it at a writable file path, e.g. "
+             f"FIBERGATE_DB=app/data/fibergate.db")
 DB_LOCK = threading.Lock()
 
 
@@ -303,17 +316,34 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": False, "fnn_error": e.detail,
                     "currency": CURRENCY}
 
+    def _frontend_file(self, parsed):
+        """Static frontend file for this path, or None.
+
+        Paywall URLs are exactly /l/<id> with an optional trailing slash —
+        the only shape the frontend paywall regex (app.js) matches.
+        Serving index.html for deeper paths would show the create form
+        at a paywall URL judges were sent, so those 404 instead.
+        """
+        parts = [p for p in parsed.path.split("/") if p]
+        if parsed.path == "/":
+            return "index.html"
+        if len(parts) == 2 and parts[0] == "l" and parts[1] and all(
+                (ch.isascii() and ch.isalnum()) or ch in "_-"
+                for ch in parts[1]):
+            return "index.html"
+        if len(parts) == 1 and parts[0] in ("index.html", "app.js",
+                                            "style.css"):
+            return parts[0]
+        return None
+
     def do_GET(self):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         qs = parse_qs(parsed.query)
         try:
             # Static frontend (app/frontend/). /l/<id> serves the paywall page.
-            if parsed.path == "/" or parsed.path.startswith("/l/") \
-                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
-                                                         "style.css")):
-                fname = "index.html" if parsed.path in ("/",) \
-                    or parsed.path.startswith("/l/") else parts[0]
+            fname = self._frontend_file(parsed)
+            if fname:
                 fpath = os.path.join(HERE, "frontend", fname)
                 if os.path.isfile(fpath):
                     with open(fpath, "rb") as f:
@@ -414,11 +444,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 return
-            if parsed.path == "/" or parsed.path.startswith("/l/") \
-                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
-                                                         "style.css")):
-                fname = "index.html" if parsed.path in ("/",) \
-                    or parsed.path.startswith("/l/") else parts[0]
+            fname = self._frontend_file(parsed)
+            if fname:
                 fpath = os.path.join(HERE, "frontend", fname)
                 if os.path.isfile(fpath):
                     self.send_response(200)
@@ -522,18 +549,18 @@ class Handler(BaseHTTPRequestHandler):
                     invoice_address, payment_hash = fnn_new_invoice(
                         row["price_shannons"],
                         f"FiberGate: {row['title'][:120]}")
-                except FnnUnavailable as e:
+                except FnnUnavailable:
+                    # Plain-English only: no raw OS/urllib detail field
+                    # to clients (/health carries the operator detail).
                     self._send(502, {
                         "error": f"Fiber node unreachable at {FNN_RPC_URL} "
                                  f"— start the fnn node (see README) and "
                                  f"retry. Creating links and the dashboard "
-                                 f"still work without it.",
-                        "detail": e.detail})
+                                 f"still work without it."})
                     return
-                except FnnError as e:
+                except FnnError:
                     self._send(502, {
-                        "error": "Fiber node could not mint an invoice",
-                        "detail": e.detail})
+                        "error": "Fiber node could not mint an invoice"})
                     return
                 now = int(time.time())
                 with DB_LOCK:
