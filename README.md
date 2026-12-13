@@ -53,6 +53,9 @@ funded channel, and testnet CKB from the
 ```bash
 cd app
 python3 backend.py            # http://127.0.0.1:8080
+# (python3 app/backend.py from the repo root works too. Python 3.9+,
+# stdlib only — nothing to install. The SQLite DB is auto-created
+# at app/data/fibergate.db on first run.)
 ```
 
 Env: `FNN_RPC_URL` (default `http://127.0.0.1:8227`),
@@ -63,6 +66,60 @@ Env: `FNN_RPC_URL` (default `http://127.0.0.1:8227`),
 Demo flow: create a 1 CKB link → open it in a second browser context → pay
 the invoice from the buyer node → content unlocks in seconds → dashboard
 shows the payment and earned total.
+
+## Judge quickstart — no Fiber node needed
+
+Cloned fresh with **no fnn node running**? The backend still boots and most
+of the product is verifiable; only invoice minting needs the node. On
+startup the backend prints a one-line warning when fnn is unreachable
+instead of failing.
+
+| Without an fnn node | With fnn on 127.0.0.1:8227 |
+|---|---|
+| UI loads, create-link form works (`201` + link URL + creator token) | everything above, plus invoice minting |
+| `GET /health` → `200 {"ok": false, "fnn_error": "fnn unreachable at …"}` | `GET /health` → `200 {"ok": true, "fnn_pubkey": …}` |
+| Dashboard lists links / paid counts | dashboard also counts settled payments |
+| `POST /api/links/<id>/invoice` → `502` with a plain-English "Fiber node unreachable" error (the paywall page shows the same in human words and keeps retrying) | `201` fresh per-buyer invoice; pay → `Paid`/`Settled` → content unlocks |
+
+60-second smoke (backend running, no node):
+
+```bash
+curl -s http://127.0.0.1:8080/health
+curl -s -X POST http://127.0.0.1:8080/api/links -H 'Content-Type: application/json' \
+  -d '{"title":"Smoke test","content":"hello","price_shannons":100000000}'
+curl -s http://127.0.0.1:8080/api/dashboard
+curl -s -X POST http://127.0.0.1:8080/api/links/<id>/invoice   # expect the friendly 502 above
+```
+
+Full automated checks (validation, no-node 502s, and the complete
+mint → `402` → `Paid` → unlock flow against a mock fnn — no real node
+needed):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Troubleshooting
+
+- **"port already in use" / address-bind error** — something else holds
+  8080. Run `FIBERGATE_PORT=8081 python3 backend.py` and browse
+  `http://127.0.0.1:8081`. A non-numeric/out-of-range `FIBERGATE_PORT`
+  exits immediately with a hint like this instead of a traceback.
+- **Page loads blank / shows the create form from a `/l/<id>` link, or
+  assets 404** — browse via the backend (`http://127.0.0.1:8080/...`),
+  never open `app/frontend/index.html` as a `file://` page (asset URLs
+  are root-absolute).
+- **Reachable only as 127.0.0.1** — the backend binds loopback only, by
+  design. On a remote/VM judge box, open it on that same machine (or
+  tunnel, e.g. `ssh -L 8080:127.0.0.1:8080 …`).
+- **`demo_e2e.py` says fnn-cli not found / exits 2** — expected on a
+  fresh clone: that script drives the maintainer's private two-node
+  stack (`node/fnn-cli`, not in this repo; see its docstring). Judges:
+  use the smoke tests above instead.
+- **Paywall stuck on "Fiber node is unreachable…"** — the seller-side fnn
+  node isn't running (or `FNN_RPC_URL` points elsewhere). Start fnn on
+  testnet with a funded channel; the page unlocks automatically once
+  invoices can be minted and paid.
 
 ## Security notes (self-audit, 2026-12-10)
 
@@ -76,6 +133,9 @@ shows the payment and earned total.
   integer ≤ 10,000 CKB (booleans rejected), request body ≤ 256 KB,
   ≤ 50 open invoices per link.
 - All SQL parameterized; static file serving is a fixed whitelist.
+- Node failures are mapped, not leaked: fnn unreachable → `502` with a
+  plain-English message (no raw socket/urllib text to clients);
+  malformed JSON → `400`, oversized body → `413`.
 
 ## Status
 

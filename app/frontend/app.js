@@ -9,7 +9,11 @@ const ckbToShannons = (c) => Math.round(parseFloat(c) * 1e8);
 async function api(path, opts) {
   const r = await fetch(path, opts);
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || ("HTTP " + r.status));
+  if (!r.ok) {
+    const err = new Error(d.error || ("HTTP " + r.status));
+    err.status = r.status;
+    throw err;
+  }
   return d;
 }
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
@@ -49,8 +53,9 @@ $("create-form").addEventListener("submit", async (ev) => {
   } catch (e) { alert("Could not create link: " + e.message); }
 });
 
-/* Paywall view: /l/<id> */
-const m = location.pathname.match(/^\/l\/([A-Za-z0-9_-]+)$/);
+/* Paywall view: /l/<id> (optional trailing slash: shared links survive
+   editors/tools that append one) */
+const m = location.pathname.match(/^\/l\/([A-Za-z0-9_-]+)\/?$/);
 if (m) {
   const id = m[1];
   $("paywall").hidden = false;
@@ -70,6 +75,13 @@ if (m) {
       const meta = await api("/api/links/" + id);
       $("pw-title").textContent = meta.title;
       $("pw-price").textContent = shannonsToCkb(meta.price_shannons) + " CKB";
+      if (meta.status && meta.status !== "Active") {
+        $("pw-status").textContent =
+          "Status: " + meta.status + " — this link was cancelled by its creator.";
+        $("pw-unpaid").hidden = true;
+        clearInterval(pollTimer);
+        return;
+      }
       if (!myInvoice) {
         myInvoice = await api("/api/links/" + id + "/invoice", { method: "POST" });
         $("pw-invoice").textContent = myInvoice.invoice_address;
@@ -83,11 +95,19 @@ if (m) {
         $("pw-status").textContent = "Status: " + st.status +
           " — waiting for payment…";
       }
-    } catch (e) { $("pw-status").textContent = "Error: " + e.message; }
+    } catch (e) {
+      $("pw-status").textContent = e.status === 502
+        ? "Seller's Fiber node is unreachable, so no invoice can be minted "
+          + "right now. (Creating links and the dashboard still work — "
+          + "see the README.) Retrying every few seconds…"
+        : "Error: " + e.message;
+    }
   };
   $("pw-copy").addEventListener("click", () => {
-    navigator.clipboard.writeText($("pw-invoice").textContent).catch(() => {});
-    $("pw-copy").textContent = "Copied!";
+    navigator.clipboard.writeText($("pw-invoice").textContent)
+      .then(() => { $("pw-copy").textContent = "Copied!"; })
+      .catch(() => { $("pw-copy").textContent =
+        "Copy failed — select the invoice above and copy manually."; });
   });
   check();
   pollTimer = setInterval(check, 5000);

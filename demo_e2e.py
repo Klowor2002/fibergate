@@ -46,12 +46,24 @@ def http(method, url, body=None, timeout=30):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {"error": "non-JSON response"}
+    except (urllib.error.URLError, OSError, TimeoutError) as e:
+        # Status 0 = nothing answered (backend/fnn stack not running);
+        # main() turns this into a friendly "start the stack" exit 2
+        # instead of a raw traceback for whoever runs this cold.
+        return 0, {"error": f"connection failed: {e}"}
 
 
 def cli(url, *args, timeout=180):
     cmd = [CLI, "-u", url, "-o", "json", *args]
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return 127, None, (f"fnn-cli not found at {CLI} — this script needs "
+                           f"the maintainer node stack (see README)")
     out = (p.stdout or "") + (p.stderr or "")
     try:
         return p.returncode, json.loads(p.stdout), out
@@ -75,8 +87,19 @@ def ready_channel():
 
 
 def main():
+    if not Path(CLI).is_file():
+        log(f"fnn-cli not found at {CLI} — demo_e2e.py drives a private "
+            f"seller+buyer fnn stack (node/fnn-cli + nodes on "
+            f"127.0.0.1:8227/8229) that is intentionally NOT in this repo. "
+            f"Without that stack, use the backend smoke tests instead: "
+            f"python3 -m unittest discover -s tests -v")
+        return 2
     code, health = http("GET", BACKEND + "/health")
     log(f"backend /health -> {code} {health}")
+    if code == 0:
+        log(f"backend not reachable at {BACKEND} — start it first: "
+            f"cd app && python3 backend.py")
+        return 2
     if code != 200:
         return 3
     for name, url in (("seller", SELLER), ("buyer", BUYER)):
