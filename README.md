@@ -114,7 +114,10 @@ python3 -m unittest discover -s tests -v
 - **Backend exits naming `FIBERGATE_DB`, or `/health` says fnn
   unreachable at a URL that looks wrong** — `FIBERGATE_DB` must point at
   a writable file path (a bare filename like `fibergate.db` works; a
-  directory does not), and `FNN_RPC_URL` must be a full URL such as
+  directory or an *empty* value does not — an empty value exits with a
+  hint, because SQLite would otherwise use throwaway temporary storage
+  and silently lose all links on restart; unset it for the default),
+  and `FNN_RPC_URL` must be a full URL such as
   `http://127.0.0.1:8227`. Both fail friendly: startup exits with a
   one-line hint instead of a traceback, and a bad RPC URL makes
   `/health` report `ok: false` instead of erroring.

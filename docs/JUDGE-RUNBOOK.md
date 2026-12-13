@@ -42,7 +42,7 @@ secret):
 | `FNN_RPC_URL` | `http://127.0.0.1:8227` | Seller fnn JSON-RPC endpoint. Must be a full URL with scheme. |
 | `FIBERGATE_CURRENCY` | `Fibt` | Invoice currency. `Fibt` is testnet; mainnet is `Fibb` (not audited here). |
 | `FIBERGATE_PORT` | `8080` | Listen port. Out-of-range/non-numeric exits with a hint, no traceback. |
-| `FIBERGATE_DB` | `app/data/fibergate.db` | SQLite file. Must be a writable **file** path; a bare filename works, a directory does not (friendly exit naming this variable). |
+| `FIBERGATE_DB` | `app/data/fibergate.db` | SQLite file. Must be a writable **file** path; a bare filename works, a directory does not, and a set-but-empty value exits with a hint (SQLite `connect("")` would silently use temporary storage lost on restart — unset it for the default). |
 
 The backend binds `127.0.0.1` only.
 
@@ -65,7 +65,7 @@ Expected:
 
   ```text
   ----------------------------------------------------------------------
-  Ran 21 tests in <seconds>s
+  Ran 24 tests in <seconds>s
 
   OK
   ```
@@ -73,8 +73,9 @@ Expected:
   Run it from the repo root (`-s tests` is relative to the cwd). The
   suite boots the real backend twice — once against a dead fnn URL
   (the cold-judge case) and once against an in-process mock fnn — plus
-  edge-config tests (bare `FIBERGATE_DB` filename, malformed
-  `FNN_RPC_URL`, DB-path-is-a-directory) and startup-error tests.
+  edge-config tests (bare `FIBERGATE_DB` filename, empty
+  `FIBERGATE_DB`, malformed `FNN_RPC_URL`, DB-path-is-a-directory)
+  and startup-error tests.
 
 What the suite proves without any real node or funds:
 
@@ -239,7 +240,7 @@ maintainer-dated claims, not as independent re-proof by this audit.
 |---|---|
 | `cannot bind 127.0.0.1:8080 … already in use` | Use another port: `FIBERGATE_PORT=8081 python3 app/backend.py`, browse `:8081`. |
 | Exits naming `FIBERGATE_PORT` | It must be an integer in 1–65535; the error line shows the fix. |
-| Exits naming `FIBERGATE_DB` / cannot open DB | Point it at a writable **file** path (bare filename OK; a directory is not). Default `app/data/fibergate.db` is created automatically. |
+| Exits naming `FIBERGATE_DB` / cannot open DB | Point it at a writable **file** path (bare filename OK; a directory is not, and an empty value exits with a hint — unset it for the default). Default `app/data/fibergate.db` is created automatically. An empty value must never silently fall back to throwaway storage. |
 | `/health` `ok: false` with a weird URL | `FNN_RPC_URL` must be a full URL, e.g. `http://127.0.0.1:8227` (scheme required). Bad values map to friendly `ok: false` / `502`, never a traceback/500 from `/health`. |
 | Blank page, or `/l/<id>` shows the create form | Browse via the backend (`http://127.0.0.1:<port>/...`), never `file://`. Use the exact `/l/<id>` (optional trailing slash) link from the create response; deeper paths are `404`. |
 | Can't reach it from another machine | By design it binds loopback only. Run it on the judge machine itself, or tunnel (`ssh -L 8080:127.0.0.1:8080 …`). |

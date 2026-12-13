@@ -32,6 +32,12 @@ class _MockFnn(BaseHTTPRequestHandler):
     created = {}  # payment_hash -> epoch created
     counter = 0
     lock = threading.Lock()
+    # Optional deterministic pause in get_invoice: when armed for a
+    # payment_hash, the handler signals pause_entered then blocks on
+    # pause_event (used to interleave a cancel during refresh_invoice).
+    pause_ph = None
+    pause_event = None
+    pause_entered = None
 
     def log_message(self, *args):
         pass
@@ -52,6 +58,10 @@ class _MockFnn(BaseHTTPRequestHandler):
                       "invoice": {"data": {"payment_hash": ph}}}
         elif method == "get_invoice":
             ph = params[0]["payment_hash"]
+            if ph == _MockFnn.pause_ph and _MockFnn.pause_event is not None:
+                if _MockFnn.pause_entered is not None:
+                    _MockFnn.pause_entered.set()
+                _MockFnn.pause_event.wait(timeout=10)
             age = time.time() - _MockFnn.created.get(ph, time.time())
             result = {"payment_hash": ph,
                       "status": "Paid" if age > PAID_AFTER_SECONDS else "Open"}
@@ -390,6 +400,63 @@ class MockNodeTests(unittest.TestCase):
         self.assertEqual(status, 410)
         self.assertNotIn("content", body)
 
+    def test_cancel_during_invoice_refresh_revokes_content(self):
+        # Regression (interleaving): the content handler loads the link,
+        # then refresh_invoice blocks on the fnn RPC. A creator cancel
+        # committing in that window must still revoke content — the
+        # authorization has to use post-refresh link state, not the
+        # stale pre-refresh row. The mock pauses get_invoice until the
+        # cancel has committed, making the interleaving deterministic.
+        link = self.b.create_link(title="CancelRace",
+                                  content="CANCEL-RACE-SECRET",
+                                  price=100000000)
+        lid, token = link["id"], link["creator_token"]
+        status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        deadline = time.time() + 10
+        paid = False
+        while time.time() < deadline:
+            status, st = self.b.request(
+                "GET", f"/api/links/{lid}/status?ph={ph}")
+            if st.get("status") in ("Paid", "Settled"):
+                paid = True
+                break
+            time.sleep(0.25)
+        self.assertTrue(paid, f"invoice never became Paid (last: {st})")
+
+        pause = threading.Event()
+        entered = threading.Event()
+        _MockFnn.pause_ph = ph
+        _MockFnn.pause_event = pause
+        _MockFnn.pause_entered = entered
+        result = {}
+
+        def fetch_content():
+            result["r"] = self.b.request(
+                "GET", f"/api/links/{lid}/content?ph={ph}")
+
+        t = threading.Thread(target=fetch_content, daemon=True)
+        try:
+            t.start()
+            self.assertTrue(entered.wait(timeout=10),
+                            "content handler never reached invoice refresh")
+            status, body = self.b.request(
+                "POST", f"/api/links/{lid}/cancel",
+                {"creator_token": token})
+            self.assertEqual((status, body.get("status")),
+                             (200, "Cancelled"))
+        finally:
+            pause.set()
+            t.join(timeout=10)
+            _MockFnn.pause_ph = None
+            _MockFnn.pause_event = None
+            _MockFnn.pause_entered = None
+        self.assertFalse(t.is_alive(), "content request never finished")
+        status, body = result["r"]
+        self.assertEqual(status, 410)
+        self.assertNotIn("content", body)
+
 
 # ---------------- judge edge config ----------------
 class EdgeConfigTests(unittest.TestCase):
@@ -454,6 +521,23 @@ class EdgeConfigTests(unittest.TestCase):
         self.assertEqual(port > 0, True)
         self.assertFalse(body["ok"])
         self.assertIn("invalid URL", body["fnn_error"])
+
+    def test_empty_db_fails_friendly(self):
+        # FIBERGATE_DB="" must not silently use sqlite's temporary
+        # database (connect("") is deleted on close: links/tokens/
+        # invoices would vanish on restart). Blank values fail loud
+        # at startup; unset the variable for the default path.
+        for value in ("", "   "):
+            with self.subTest(value=repr(value)):
+                env = dict(os.environ, FIBERGATE_PORT=str(free_port()),
+                           FIBERGATE_DB=value)
+                p = subprocess.run([sys.executable, str(BACKEND)], env=env,
+                                   capture_output=True, text=True, timeout=15)
+                out = p.stdout + p.stderr
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("FIBERGATE_DB", out)
+                self.assertIn("empty", out)
+                self.assertNotIn("Traceback", out)
 
     def test_db_directory_path_fails_friendly(self):
         env = dict(os.environ, FIBERGATE_PORT=str(free_port()),

@@ -40,7 +40,8 @@ Endpoints (all JSON):
 
 Env: FNN_RPC_URL (default http://127.0.0.1:8227), FIBERGATE_CURRENCY
 (default Fibt), FIBERGATE_PORT (default 8080), FIBERGATE_DB (default
-<app dir>/data/fibergate.db). Binds 127.0.0.1 only.
+<app dir>/data/fibergate.db; set-but-empty is a startup error, not
+the default — unset it instead). Binds 127.0.0.1 only.
 """
 import json
 import mimetypes
@@ -92,6 +93,15 @@ class BodyTooLarge(ValueError):
 class BodyInvalid(ValueError):
     pass
 DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
+if not DB_PATH.strip():
+    # os.environ.get returns "" for a set-but-empty variable (not the
+    # default), and sqlite3.connect("") opens a temporary database
+    # deleted on close — links, creator tokens and invoices would
+    # silently vanish on restart while the server looks healthy.
+    # Fail loud like FIBERGATE_PORT above; unset for the default path.
+    sys.exit("error: FIBERGATE_DB is set but empty — point it at a "
+             "writable file path, e.g. FIBERGATE_DB=app/data/fibergate.db "
+             "(or unset it to use that default)")
 INVOICE_EXPIRY_SECONDS = 3600
 WATCH_INTERVAL_SECONDS = 10
 MAX_BODY_BYTES = 256 * 1024
@@ -414,17 +424,34 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {"id": link_id, "status": inv["status"],
                                      "paid_at": inv["paid_at"]})
                     return
-                if row["status"] != "Active":
-                    self._send(410, {"error": "link is not active",
-                                     "status": row["status"]})
-                    return
-                if inv["status"] not in PAID_STATUSES:
-                    self._send(402, {"error": "not paid",
-                                     "status": inv["status"]})
-                    return
-                out = link_to_public(row)
-                out["content"] = row["content"]
-                self._send(200, out)
+                # Authorize content on post-refresh state, decided
+                # atomically under DB_LOCK: refresh_invoice blocks on
+                # the fnn RPC, so `row`/`inv` above may be stale if a
+                # creator cancel committed in that window (cancel's
+                # local commit takes DB_LOCK too, so the decision
+                # linearizes before or after it — never on a mix).
+                with DB_LOCK:
+                    fresh = DB.execute("SELECT * FROM links WHERE id=?",
+                                       (link_id,)).fetchone()
+                    fresh_inv = DB.execute(
+                        "SELECT * FROM invoices WHERE payment_hash=? "
+                        "AND link_id=?", (ph, link_id)).fetchone()
+                    if not fresh:
+                        code, out = 404, {"error": "link not found"}
+                    elif fresh["status"] != "Active":
+                        code, out = 410, {"error": "link is not active",
+                                          "status": fresh["status"]}
+                    elif not fresh_inv or \
+                            fresh_inv["status"] not in PAID_STATUSES:
+                        code, out = 402, {
+                            "error": "not paid",
+                            "status": fresh_inv["status"] if fresh_inv
+                            else inv["status"]}
+                    else:
+                        out = link_to_public(fresh)
+                        out["content"] = fresh["content"]
+                        code = 200
+                self._send(code, out)
                 return
             self._send(404, {"error": "not found"})
         except FnnUnavailable as e:
