@@ -100,7 +100,7 @@ python3 -m unittest discover -s tests -v
 ```
 
 CI runs the same suite on every push and pull request
-(`.github/workflows/tests.yml`, Python 3.9 + 3.12).
+(`.github/workflows/tests.yml`, Python 3.12 + 3.13).
 
 ## Troubleshooting
 
