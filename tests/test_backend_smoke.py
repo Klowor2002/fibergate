@@ -35,6 +35,7 @@ class _MockFnn(BaseHTTPRequestHandler):
     lock = threading.Lock()
     get_invoice_delay = 0  # test hook: stall get_invoice (race tests)
     never_paid = False  # test hook: keep invoices Open (cap tests)
+    get_invoice_error = False  # test hook: get_invoice RPC errors (refresh keeps last-known)
 
     def log_message(self, *args):
         pass
@@ -54,6 +55,16 @@ class _MockFnn(BaseHTTPRequestHandler):
             result = {"invoice_address": "fibt1mock" + ph[2:14],
                       "invoice": {"data": {"payment_hash": ph}}}
         elif method == "get_invoice":
+            if _MockFnn.get_invoice_error:
+                err = json.dumps({"jsonrpc": "2.0", "id": 1,
+                                  "error": {"code": -32000,
+                                            "message": "mock rpc down"}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err)))
+                self.end_headers()
+                self.wfile.write(err)
+                return
             if _MockFnn.get_invoice_delay:
                 time.sleep(_MockFnn.get_invoice_delay)
             ph = params[0]["payment_hash"]
@@ -534,21 +545,56 @@ class MockNodeTests(unittest.TestCase):
                 conn.close()
             status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
             self.assertEqual(status, 201, inv)
-            # Stale rows keep their authoritative 'Open' status (only
-            # excluded from the cap count): the watcher polls Open
-            # rows only, so overwriting them (e.g. to 'Expired')
-            # would strand a payment that settled before expiry
-            # while refreshes were failing.
+            # The mint path itself never overwrites stale rows (it
+            # only excludes them from the cap count), so a payment
+            # that settled before expiry while refreshes were
+            # failing still reconciles. The watcher may since have
+            # expired genuinely unpaid stale rows after a
+            # node-confirmed Open answer — Open or Expired are both
+            # correct for them, Paid/Cancelled never are. The fresh
+            # mint is Open. Total rows: 50 stale + 1 fresh.
             conn = sqlite3.connect(db_path, timeout=10)
             try:
-                open_rows = conn.execute(
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM invoices WHERE link_id=?",
+                    (lid,)).fetchone()[0]
+                bad = conn.execute(
                     "SELECT COUNT(*) FROM invoices WHERE link_id=? "
-                    "AND status='Open'", (lid,)).fetchone()[0]
+                    "AND status NOT IN ('Open','Expired')",
+                    (lid,)).fetchone()[0]
+                fresh = conn.execute(
+                    "SELECT status FROM invoices WHERE payment_hash=?",
+                    (inv["payment_hash"],)).fetchone()[0]
             finally:
                 conn.close()
-            self.assertEqual(open_rows, 51)  # 50 stale + 1 fresh mint
+            self.assertEqual(total, 51)
+            self.assertEqual(bad, 0)
+            self.assertEqual(fresh, "Open")
         finally:
             _MockFnn.never_paid = False
+
+    def _db_path(self):
+        return os.path.join(self.b.tmp.name, "test.db")
+
+    def _inv_status(self, ph):
+        conn = sqlite3.connect(self._db_path(), timeout=10)
+        try:
+            row = conn.execute(
+                "SELECT status FROM invoices WHERE payment_hash=?",
+                (ph,)).fetchone()
+        finally:
+            conn.close()
+        return row[0] if row else None
+
+    def _backdate(self, ph, seconds=7200):
+        conn = sqlite3.connect(self._db_path(), timeout=10)
+        try:
+            conn.execute(
+                "UPDATE invoices SET created_at = created_at - ? "
+                "WHERE payment_hash=?", (seconds, ph))
+            conn.commit()
+        finally:
+            conn.close()
 
     def test_stale_invoice_reconciles_to_paid_via_watcher(self):
         # Review-round regression (medium): if a payment settled
@@ -600,6 +646,134 @@ class MockNodeTests(unittest.TestCase):
                 break
             time.sleep(0.5)
         self.assertGreaterEqual(paid_count, 1)
+
+    def test_expired_unpaid_invoice_expires_via_watcher(self):
+        # Expired-unpaid (still removed): the node answers Open past
+        # the local expiry, so the watcher confirms unpaid and
+        # expires the row out of the watcher instead of polling it
+        # every interval forever.
+        link = self.b.create_link(title="ExpiredUnpaid", content="x")
+        _MockFnn.never_paid = True
+        try:
+            status, inv = self.b.request(
+                "POST", f"/api/links/{link['id']}/invoice")
+            self.assertEqual(status, 201, inv)
+            ph = inv["payment_hash"]
+            self._backdate(ph)
+            deadline = time.time() + 30
+            while time.time() < deadline \
+                    and self._inv_status(ph) != "Expired":
+                time.sleep(0.5)
+            self.assertEqual(self._inv_status(ph), "Expired")
+        finally:
+            _MockFnn.never_paid = False
+
+    def test_expired_settled_invoice_stays_paid(self):
+        # Expired-settled (kept): a row already Paid in the DB is
+        # never expired by the mint cap path or the watcher sweep,
+        # even after its created_at is moved past the expiry.
+        link = self.b.create_link(title="ExpiredSettled", content="x")
+        lid = link["id"]
+        status, inv = self.b.request(
+            "POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        deadline = time.time() + 10
+        state = None
+        while time.time() < deadline:
+            status, body = self.b.request(
+                "GET", f"/api/links/{lid}/status?ph={ph}")
+            state = body.get("status")
+            if state == "Paid":
+                break
+            time.sleep(0.3)
+        self.assertEqual(state, "Paid")
+        self._backdate(ph)
+        status, inv_b = self.b.request(
+            "POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv_b)
+        _MockFnn.created[inv_b["payment_hash"]] = time.time() + 3600
+        time.sleep(12)  # at least one watcher tick, whatever the phase
+        self.assertEqual(self._inv_status(ph), "Paid")
+
+    def test_expired_pending_invoice_kept_until_reconciled(self):
+        # Expired-pending-reconciliation (kept until reconciled):
+        # while RPC refreshes fail, a past-expiry Open row must NOT
+        # be expired locally; once the node recovers, the watcher
+        # reconciles it to Paid with nobody polling the hash.
+        link = self.b.create_link(title="ExpiredPending", content="x")
+        lid = link["id"]
+        _MockFnn.get_invoice_error = True
+        try:
+            status, inv_a = self.b.request(
+                "POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 201, inv_a)
+            ph_a = inv_a["payment_hash"]
+            self._backdate(ph_a)
+            time.sleep(12)  # watcher ticks while RPC is failing
+            self.assertEqual(self._inv_status(ph_a), "Open")
+            status, inv_b = self.b.request(
+                "POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 201, inv_b)
+            self.assertEqual(self._inv_status(ph_a), "Open")
+            _MockFnn.created[inv_b["payment_hash"]] = time.time() + 3600
+            _MockFnn.get_invoice_error = False  # node recovers; A is Paid in mock time
+        finally:
+            _MockFnn.get_invoice_error = False
+        deadline = time.time() + 30
+        paid_count = 0
+        while time.time() < deadline:
+            status, dash = self.b.request("GET", "/api/dashboard")
+            self.assertEqual(status, 200, dash)
+            mine = [r for r in dash["links"] if r["id"] == lid]
+            paid_count = mine[0]["paid_count"] if mine else 0
+            if paid_count >= 1:
+                break
+            time.sleep(0.5)
+        self.assertGreaterEqual(paid_count, 1)
+        self.assertEqual(self._inv_status(ph_a), "Paid")
+
+    def test_legacy_expired_rows_reconcile_after_restart(self):
+        # Rows an older build marked 'Expired' locally (without
+        # asking the node) are re-queued Open on boot and reconciled
+        # by the watcher — Paid here — with nobody polling the hash.
+        b = self.b
+        link = b.create_link(title="LegacyExpired", content="x")
+        lid = link["id"]
+        status, inv = b.request("POST", f"/api/links/{lid}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        time.sleep(1.2)  # mock: Paid by age now; nobody polls ph
+        conn = sqlite3.connect(self._db_path(), timeout=10)
+        try:
+            conn.execute(
+                "UPDATE invoices SET status='Expired', "
+                "created_at = created_at - 7200 WHERE payment_hash=?",
+                (ph,))
+            conn.commit()
+        finally:
+            conn.close()
+        mock_url = f"http://127.0.0.1:{_mock_server.server_address[1]}"
+        env = dict(os.environ, FIBERGATE_PORT=str(b.port),
+                   FIBERGATE_DB=self._db_path(), FNN_RPC_URL=mock_url)
+        b.proc.terminate()
+        b.proc.wait(timeout=5)
+        b.proc = subprocess.Popen(
+            [sys.executable, str(BACKEND)], env=env,
+            stdout=b.log, stderr=subprocess.STDOUT)
+        b._wait_ready()
+        deadline = time.time() + 30
+        paid_count = 0
+        while time.time() < deadline:
+            status, dash = b.request("GET", "/api/dashboard")
+            self.assertEqual(status, 200, dash)
+            mine = [r for r in dash["links"] if r["id"] == lid]
+            paid_count = mine[0]["paid_count"] if mine else 0
+            if paid_count >= 1:
+                break
+            time.sleep(0.5)
+        self.assertGreaterEqual(paid_count, 1)
+        self.assertEqual(self._inv_status(ph), "Paid")
 
 
 # ---------------- malformed FNN_RPC_URL ----------------

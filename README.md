@@ -152,7 +152,10 @@ GitHub Actions runs the same suite on push and pull requests
 - Input caps: title ≤ 200 chars, content ≤ 100 k chars, price a positive
   integer ≤ 10,000 CKB (booleans rejected), request body ≤ 256 KB,
   ≤ 50 open invoices per link (invoices past their 3600s mint expiry
-  stop counting toward the cap).
+  stop counting toward the cap; the watcher marks such an invoice
+  `Expired` only after the node confirms it unpaid — while RPC is
+  failing the row stays `Open`, so a payment that settled before
+  expiry still reconciles to `Paid` instead of being expired away).
 - All SQL parameterized; static file serving is a fixed whitelist.
 - Node failures are mapped, not leaked: invoice minting with fnn
   unreachable → `502` with a plain-English `error` only (no raw

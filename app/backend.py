@@ -226,6 +226,14 @@ def db():
         created_at INTEGER NOT NULL,
         paid_at INTEGER
     )""")
+    # 'Expired' is only ever written after the node confirmed the
+    # invoice unpaid (see watch_loop), but rows marked Expired by an
+    # older build — which flipped rows locally without asking the
+    # node — must not stay stranded outside the watcher across a
+    # restart. Re-queue them as Open; the watcher then reconciles
+    # each against the node (Paid if the money landed before
+    # expiry, Expired again only on a node-confirmed unpaid answer).
+    conn.execute("UPDATE invoices SET status='Open' WHERE status='Expired'")
     conn.commit()
     return conn
 
@@ -257,13 +265,19 @@ def get_link(link_id):
                           (link_id,)).fetchone()
 
 
-def refresh_invoice(inv):
-    """Ask fnn for the live invoice status; persist any change."""
+def _refresh_invoice(inv):
+    """Ask fnn for the live invoice status; persist any change.
+
+    Returns (row, contacted). contacted is True only when the node
+    answered with a usable status string — callers must not treat
+    an unreachable/erroring node as proof an invoice is unpaid."""
     try:
         live = fnn_get_invoice(inv["payment_hash"])
+        status = live.get("status") if isinstance(live, dict) else None
     except Exception:
-        return inv  # fnn unreachable: keep last known status
-    status = live.get("status", inv["status"])
+        return inv, False  # fnn unreachable: keep last known status
+    if not isinstance(status, str):
+        return inv, False
     if status != inv["status"]:
         with DB_LOCK:
             paid_at = int(time.time()) if status in PAID_STATUSES \
@@ -274,7 +288,12 @@ def refresh_invoice(inv):
             DB.commit()
             inv = DB.execute("SELECT * FROM invoices WHERE payment_hash=?",
                              (inv["payment_hash"],)).fetchone()
-    return inv
+    return inv, True
+
+
+def refresh_invoice(inv):
+    row, _contacted = _refresh_invoice(inv)
+    return row
 
 
 def watch_loop():
@@ -286,7 +305,27 @@ def watch_loop():
                 rows = DB.execute(
                     "SELECT * FROM invoices WHERE status='Open'").fetchall()
             for row in rows:
-                refresh_invoice(row)
+                refreshed, contacted = _refresh_invoice(row)
+                # Local expiry, applied only to node-confirmed
+                # unpaid rows: the node just answered and the
+                # invoice is still Open past its expiry, so the
+                # money had not landed as of that answer and the
+                # row can leave the watcher as Expired. A Paid
+                # answer already moved the row to Paid above, and
+                # an unreachable/erroring node (contacted=False)
+                # proves nothing — such rows stay Open and keep
+                # reconciling, so a payment that settled before
+                # expiry while RPC was down still lands as Paid
+                # instead of being expired away locally.
+                if contacted and refreshed["status"] == "Open" and \
+                        refreshed["created_at"] <= \
+                        int(time.time()) - INVOICE_EXPIRY_SECONDS:
+                    with DB_LOCK:
+                        DB.execute(
+                            "UPDATE invoices SET status='Expired' "
+                            "WHERE payment_hash=? AND status='Open'",
+                            (refreshed["payment_hash"],))
+                        DB.commit()
         except Exception:
             pass
         time.sleep(WATCH_INTERVAL_SECONDS)
@@ -674,8 +713,12 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     with DB_LOCK:
+                        # Guard on Open: a watcher refresh that
+                        # reconciled this invoice to Paid after the
+                        # select above must not be overwritten to
+                        # Cancelled here — settled money stays settled.
                         DB.execute("UPDATE invoices SET status='Cancelled' "
-                                   "WHERE payment_hash=?",
+                                   "WHERE payment_hash=? AND status='Open'",
                                    (inv["payment_hash"],))
                         DB.commit()
                 with DB_LOCK:
