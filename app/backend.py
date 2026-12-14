@@ -305,12 +305,20 @@ def watch_loop():
                 rows = DB.execute(
                     "SELECT * FROM invoices WHERE status='Open'").fetchall()
             for row in rows:
+                # Expiry eligibility is decided BEFORE the RPC: the
+                # node samples its answer sometime after this
+                # instant, so a row already past expiry now was
+                # already past expiry when sampled Open. Deciding
+                # after the RPC returns would let a slow,
+                # pre-expiry-sampled Open answer retire an invoice
+                # that settled before expiry in the meantime.
+                deadline = int(time.time()) - INVOICE_EXPIRY_SECONDS
                 refreshed, contacted = _refresh_invoice(row)
                 # Local expiry, applied only to node-confirmed
-                # unpaid rows: the node just answered and the
-                # invoice is still Open past its expiry, so the
-                # money had not landed as of that answer and the
-                # row can leave the watcher as Expired. A Paid
+                # unpaid rows: the node answered Open and the row
+                # was past expiry when the answer was sampled, so
+                # the money had not landed as of that answer and
+                # the row can leave the watcher as Expired. A Paid
                 # answer already moved the row to Paid above, and
                 # an unreachable/erroring node (contacted=False)
                 # proves nothing — such rows stay Open and keep
@@ -318,8 +326,7 @@ def watch_loop():
                 # expiry while RPC was down still lands as Paid
                 # instead of being expired away locally.
                 if contacted and refreshed["status"] == "Open" and \
-                        refreshed["created_at"] <= \
-                        int(time.time()) - INVOICE_EXPIRY_SECONDS:
+                        refreshed["created_at"] <= deadline:
                     with DB_LOCK:
                         DB.execute(
                             "UPDATE invoices SET status='Expired' "
