@@ -36,6 +36,8 @@ class _MockFnn(BaseHTTPRequestHandler):
     get_invoice_delay = 0  # test hook: stall get_invoice (race tests)
     never_paid = False  # test hook: keep invoices Open (cap tests)
     get_invoice_error = False  # test hook: get_invoice RPC errors (refresh keeps last-known)
+    hold_open_for = None  # test hook: payment_hash whose next get_invoice is held
+    hold_open_delay = 0  # test hook: seconds to hold that Open answer
 
     def log_message(self, *args):
         pass
@@ -68,10 +70,21 @@ class _MockFnn(BaseHTTPRequestHandler):
             if _MockFnn.get_invoice_delay:
                 time.sleep(_MockFnn.get_invoice_delay)
             ph = params[0]["payment_hash"]
-            age = time.time() - _MockFnn.created.get(ph, time.time())
-            result = {"payment_hash": ph,
-                      "status": "Open" if _MockFnn.never_paid else
-                      ("Paid" if age > PAID_AFTER_SECONDS else "Open")}
+            if _MockFnn.hold_open_for == ph and _MockFnn.hold_open_delay:
+                # Test hook (one-shot): answer Open as sampled BEFORE
+                # the delay, delivered after it. A payment settling
+                # during the delay must not be retired by this stale
+                # answer.
+                delay = _MockFnn.hold_open_delay
+                _MockFnn.hold_open_for = None
+                _MockFnn.hold_open_delay = 0
+                time.sleep(delay)
+                result = {"payment_hash": ph, "status": "Open"}
+            else:
+                age = time.time() - _MockFnn.created.get(ph, time.time())
+                result = {"payment_hash": ph,
+                          "status": "Open" if _MockFnn.never_paid else
+                          ("Paid" if age > PAID_AFTER_SECONDS else "Open")}
         elif method == "cancel_invoice":
             result = {"status": "Cancelled"}
         else:
@@ -774,6 +787,41 @@ class MockNodeTests(unittest.TestCase):
             time.sleep(0.5)
         self.assertGreaterEqual(paid_count, 1)
         self.assertEqual(self._inv_status(ph), "Paid")
+
+    def test_expiry_decided_before_rpc_not_on_delivery(self):
+        # Review-round regression: expiry eligibility must be
+        # judged when the confirming RPC is ISSUED, not when its
+        # already-sampled Open answer arrives. The held Open answer
+        # is sampled before the local expiry but delivered ~12s
+        # later, after it, while the invoice has in fact settled
+        # (mock age >1s). The row must never become Expired; a
+        # later watcher tick reconciles it to Paid.
+        link = self.b.create_link(title="ExpiryRace", content="x")
+        status, inv = self.b.request(
+            "POST", f"/api/links/{link['id']}/invoice")
+        self.assertEqual(status, 201, inv)
+        ph = inv["payment_hash"]
+        _MockFnn.hold_open_for = ph
+        _MockFnn.hold_open_delay = 12
+        conn = sqlite3.connect(self._db_path(), timeout=10)
+        try:
+            conn.execute(
+                "UPDATE invoices SET created_at=? WHERE payment_hash=?",
+                (int(time.time()) - 3588, ph))  # local expiry ~12s out
+            conn.commit()
+        finally:
+            conn.close()
+        try:
+            deadline = time.time() + 45
+            state = self._inv_status(ph)
+            while time.time() < deadline and state != "Paid":
+                self.assertNotEqual(state, "Expired")
+                time.sleep(0.5)
+                state = self._inv_status(ph)
+            self.assertEqual(state, "Paid")
+        finally:
+            _MockFnn.hold_open_for = None
+            _MockFnn.hold_open_delay = 0
 
 
 # ---------------- malformed FNN_RPC_URL ----------------
