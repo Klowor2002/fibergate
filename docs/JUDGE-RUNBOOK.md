@@ -65,7 +65,7 @@ Expected:
 
   ```text
   ----------------------------------------------------------------------
-  Ran 33 tests in <seconds>s
+  Ran 34 tests in <seconds>s
 
   OK
   ```

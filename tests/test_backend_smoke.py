@@ -550,6 +550,57 @@ class MockNodeTests(unittest.TestCase):
         finally:
             _MockFnn.never_paid = False
 
+    def test_stale_invoice_reconciles_to_paid_via_watcher(self):
+        # Review-round regression (medium): if a payment settled
+        # before expiry while RPC refreshes were failing, the cached
+        # row stays 'Open'. A later mint must not flip it to
+        # 'Expired' — watch_loop polls Open rows only, so once the
+        # node answers again the watcher must reconcile it to Paid
+        # (and the dashboard must count it) with nobody polling the
+        # original payment hash.
+        link = self.b.create_link(title="WatcherReconcile", content="x")
+        lid = link["id"]
+        _MockFnn.never_paid = True
+        try:
+            status, inv_a = self.b.request(
+                "POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 201, inv_a)
+            ph_a = inv_a["payment_hash"]
+            db_path = os.path.join(self.b.tmp.name, "test.db")
+            conn = sqlite3.connect(db_path, timeout=10)
+            try:
+                conn.execute(
+                    "UPDATE invoices SET created_at = created_at - 7200 "
+                    "WHERE payment_hash=?", (ph_a,))
+                conn.commit()
+            finally:
+                conn.close()
+            # A second mint runs the cap-expiry path that used to
+            # overwrite stale rows to 'Expired'.
+            status, inv_b = self.b.request(
+                "POST", f"/api/links/{lid}/invoice")
+            self.assertEqual(status, 201, inv_b)
+            # Keep B unpaid in the mock (birth in the future) so only
+            # A can reconcile; then let the node "recover" — A is
+            # >1s old in mock time, so get_invoice now says Paid.
+            _MockFnn.created[inv_b["payment_hash"]] = time.time() + 3600
+        finally:
+            _MockFnn.never_paid = False
+        # Nobody polls A's status: only the background watcher (10s
+        # interval, Open rows only) can move the DB row, and the
+        # dashboard reads the DB directly without refreshing.
+        deadline = time.time() + 30
+        paid_count = 0
+        while time.time() < deadline:
+            status, dash = self.b.request("GET", "/api/dashboard")
+            self.assertEqual(status, 200, dash)
+            mine = [r for r in dash["links"] if r["id"] == lid]
+            paid_count = mine[0]["paid_count"] if mine else 0
+            if paid_count >= 1:
+                break
+            time.sleep(0.5)
+        self.assertGreaterEqual(paid_count, 1)
+
 
 # ---------------- malformed FNN_RPC_URL ----------------
 class MalformedFnnUrlTests(unittest.TestCase):
