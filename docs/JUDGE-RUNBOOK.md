@@ -11,7 +11,8 @@ Audit snapshot: final submission audit, 2026-12-13, on Linux x86_64 with
 Python 3.12.3, starting from a fresh clone of the default branch. The
 automated suite at that snapshot ran **21 tests, all passing** (the count
 may grow if tests are added later; the command and the `OK` result are
-what matter).
+what matter). Superseded counts: PR #8 head `30fd6e7` ran **34 tests** —
+see `docs/SUBMISSION-PACK.md` §3/§5 for the timed cold-clone verification.
 
 > Testnet demo only. No real funds anywhere. The backend talks to a
 > local fnn node over JSON-RPC; key custody stays in fnn, and the

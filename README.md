@@ -58,9 +58,9 @@ funded channel, and testnet CKB from the
 ```bash
 cd app
 python3 backend.py            # http://127.0.0.1:8080
-# (python3 app/backend.py from the repo root works too. Python 3.9+,
-# stdlib only — nothing to install. The SQLite DB is auto-created
-# at app/data/fibergate.db on first run.)
+# (python3 app/backend.py from the repo root works too. Python 3.9+
+# intended, verified on 3.12/3.13; stdlib only — nothing to install.
+# The SQLite DB is auto-created at app/data/fibergate.db on first run.)
 ```
 
 Env: `FNN_RPC_URL` (default `http://127.0.0.1:8227`),
