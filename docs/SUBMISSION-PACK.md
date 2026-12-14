@@ -48,7 +48,7 @@ A creator creates a link with a title, content text, and a price in shannons (PO
 
 Why per-buyer invoices: an invoice's payment_hash is decodable from the invoice itself, so one shared invoice per link would let every later visitor reuse the first buyer's payment hash and unlock for free. Minting a fresh invoice per buyer makes each unlock cost one real payment (app/backend.py unlock model, cross-link guarded in the test suite).
 
-No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (34 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow.
+No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (38 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow.
 
 The live two-node testnet demo (demo_e2e.py, explicit 1-hop router because a private loopback channel is not in the gossip graph) needs the maintainer's private fnn stack and a funded channel; it is not part of a fresh clone. Mock-track results must never be presented as a live channel payment.
 ```
@@ -60,7 +60,7 @@ Backend: Python (stdlib only, no dependencies to install) — http.server Thread
 Frontend: vanilla HTML/CSS/JS, no build step, no package.json.
 Payments: Fiber Network payment channels on CKB testnet (currency Fibt); buyer pays from their own Fiber wallet/node (e.g. fnn-cli payment send_payment --invoice ... on a gossip-routable channel).
 Demo driver: demo_e2e.py (maintainer two-node loopback stack; explicit-router payment for a private channel).
-Tests/CI: Python unittest suite (34 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
+Tests/CI: Python unittest suite (38 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
 Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverless deployment: the service is a loopback-only local server by design.
 ```
 
@@ -264,6 +264,23 @@ pass/fail counts, no placeholders:
   deployments count 0; no LICENSE tracked (`git ls-files`).
 - `npx playwright --version` → `Version 1.66.0`, exit 0 (CLI presence
   check only; no Playwright suite exists in-repo).
+- Consolidation (2026-12-14, branch `consolidated-submit-gate`, merges
+  #7→#8→#10→#9 onto `master`): cold clone from origin at `4de5d3b` →
+  `python3 -m unittest discover -s tests -v` → **Ran 38 tests, OK —
+  38 pass / 0 fail** (52.181s cold clone; 52.162s in the consolidating
+  worktree). README-literal no-node walk re-run: boot warning, `/health`
+  200 `ok:false`, create 201, dashboard 200, invoice 502, `/l/<id>/extra`
+  404, cold `demo_e2e.py --check` exit 2. Mock-fnn singled tests:
+  `test_mint_pay_unlock_flow_and_cross_link_guard` 1/1 OK (1.731s) plus
+  the three #10 expiry tests 3/3 OK singled (10.573s / 10.575s / 13.580s).
+  Present-tense suite counts above updated 34→38 for the consolidated
+  tree; the §3/§5 measurements above remain the historical log for head
+  `30fd6e7` (#8). Supersession of #2–#5 (ancestry + diffs) is tabled in
+  the consolidated PR body. MCP proposals re-requested 2026-12-14
+  (Review-and-add, not waited on): Playwright setup
+  `01M9TFB85YEZN5899S53Z42AJZ`, Context7 setup
+  `01M9TFB85BMM8N0ZQTBDWR3552`; `npx playwright --version` → 1.66.0 and
+  `npx playwright test` → `Error: No tests found` (no suite in-repo).
 
 Not verified: live two-node fnn payment, mainnet/`Fibb`, Python <3.12,
 any hosted/Vercel deployment (none exists).
