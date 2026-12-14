@@ -479,6 +479,19 @@ class MockNodeTests(unittest.TestCase):
                 conn.close()
             status, inv = self.b.request("POST", f"/api/links/{lid}/invoice")
             self.assertEqual(status, 201, inv)
+            # Stale rows keep their authoritative 'Open' status (only
+            # excluded from the cap count): the watcher polls Open
+            # rows only, so overwriting them (e.g. to 'Expired')
+            # would strand a payment that settled before expiry
+            # while refreshes were failing.
+            conn = sqlite3.connect(db_path, timeout=10)
+            try:
+                open_rows = conn.execute(
+                    "SELECT COUNT(*) FROM invoices WHERE link_id=? "
+                    "AND status='Open'", (lid,)).fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(open_rows, 51)  # 50 stale + 1 fresh mint
         finally:
             _MockFnn.never_paid = False
 

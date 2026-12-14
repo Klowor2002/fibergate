@@ -573,21 +573,20 @@ class Handler(BaseHTTPRequestHandler):
                                      "status": row["status"]})
                     return
                 with DB_LOCK:
-                    # Expire abandoned invoices past their mint expiry
-                    # before counting: DB 'Open' rows are otherwise only
-                    # cleared by a watcher refresh or cancel, so 50
-                    # abandoned mints would 429 the link forever even
-                    # after every invoice has expired ("retry shortly"
-                    # must become true once the expiry has passed).
-                    DB.execute(
-                        "UPDATE invoices SET status='Expired' "
-                        "WHERE link_id=? AND status='Open' "
-                        "AND created_at<=?",
-                        (link_id, int(time.time()) - INVOICE_EXPIRY_SECONDS))
-                    DB.commit()
+                    # Exclude invoices past their mint expiry from the
+                    # cap count, but do NOT overwrite their status: a
+                    # payment may have settled before expiry while RPC
+                    # refreshes were failing (node unreachable), and
+                    # the watcher (Open rows only) must keep
+                    # reconciling such rows to Paid. Counting only
+                    # unexpired Open rows still unblocks minting after
+                    # 50 abandoned mints ("retry shortly" becomes true
+                    # once the expiry has passed).
                     open_n = DB.execute(
                         "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
-                        "AND status='Open'", (link_id,)).fetchone()["n"]
+                        "AND status='Open' AND created_at>?",
+                        (link_id,
+                         int(time.time()) - INVOICE_EXPIRY_SECONDS)).fetchone()["n"]
                 if open_n >= MAX_OPEN_INVOICES_PER_LINK:
                     self._send(429, {"error": "too many open invoices for "
                                               "this link; retry shortly"})

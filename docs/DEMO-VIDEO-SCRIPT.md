@@ -62,7 +62,7 @@ that stack, `python3 demo_e2e.py --check` correctly exits `2` with
 | 0:15 | `python3 demo_e2e.py` running: channel ready, link created, invoice minted | "One command: peer → channel → paid link → per-buyer invoice." |
 | 0:45 | `content before pay -> 402` line, then the payment lines (`send_payment_with_router` — explicit 1-hop router for this private loopback channel) | "Unpaid content is `402`. This private channel is not in the gossip graph, so the demo pays with an explicit router instead of plain route-building." |
 | 1:10 | Status polls reaching `Paid`/`Settled`, `PAID STATUS STRING`, content-after-pay line, dashboard line, `DEMO SUCCESS` | "Settlement over the channel flips the invoice to Paid; the same payment hash now unlocks the content, and the dashboard counts 1 CKB earned." |
-| 1:30 | Paywall page in a browser showing the unlocked content | "The buyer page polls status every few seconds and unlocks in-page — no refresh needed." |
+| 1:30 | Paywall page in a browser showing the unlocked content | "The buyer page polls status every few seconds and unlocks in-page — no refresh needed." First pay the invoice **displayed in the browser** from the buyer wallet/node (the page mints its own fresh per-buyer invoice; the `demo_e2e.py` payment above settles a different invoice and will not unlock this browser page). Or end Track B on the CLI content-after-pay response and skip this shot. |
 
 ## Close (both tracks)
 
