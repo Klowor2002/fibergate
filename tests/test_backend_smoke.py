@@ -255,6 +255,61 @@ class NoNodeTests(unittest.TestCase):
                 self.assertEqual(status, 400, (raw, status, body))
                 self.assertIn("object", body["error"])
 
+    def test_create_rejects_non_string_title_content(self):
+        # title/content must be JSON strings, like price_shannons is
+        # type-checked. Non-strings were silently str()-coerced and
+        # stored as Python repr text ("['x']", "{'a': 1}") with a 201.
+        cases = [
+            ({"title": 123, "content": "x", "price_shannons": 100}, "int title"),
+            ({"title": ["a"], "content": "x", "price_shannons": 100}, "list title"),
+            ({"title": {"a": 1}, "content": "x", "price_shannons": 100}, "dict title"),
+            ({"title": True, "content": "x", "price_shannons": 100}, "bool title"),
+            ({"title": "T", "content": 123, "price_shannons": 100}, "int content"),
+            ({"title": "T", "content": ["x"], "price_shannons": 100}, "list content"),
+            ({"title": "T", "content": {"a": 1}, "price_shannons": 100}, "dict content"),
+            ({"title": "T", "content": True, "price_shannons": 100}, "bool content"),
+        ]
+        for payload, label in cases:
+            with self.subTest(label):
+                status, body = self.b.request("POST", "/api/links", payload)
+                self.assertEqual(status, 400, (label, status, body))
+                self.assertIn("error", body)
+
+    def test_create_rejects_surrogate_title_content(self):
+        # Lone surrogates (U+D800 via JSON escape) are strings but
+        # cannot be stored in sqlite UTF-8; they must be a friendly
+        # 400, not a 500 leaking the codec error text.
+        surrogate = chr(0xD800)
+        payloads = [
+            {"title": "bad" + surrogate + "x", "content": "x",
+             "price_shannons": 100},
+            {"title": "T", "content": "bad" + surrogate + "x",
+             "price_shannons": 100},
+        ]
+        for payload in payloads:
+            with self.subTest(payload=payload["title"]):
+                raw = json.dumps(payload).encode()
+                status, body = self.b.request("POST", "/api/links", raw=raw)
+                self.assertEqual(status, 400, (raw, status, body))
+                self.assertNotIn("surrogates", json.dumps(body))
+                self.assertNotIn("codec", json.dumps(body))
+
+    def test_cancel_non_ascii_token_is_403_not_500(self):
+        # secrets.compare_digest raises TypeError on non-ASCII str
+        # tokens; a wrong token of any content must be a plain 403.
+        link = self.b.create_link()
+        lid = link["id"]
+        status, body = self.b.request(
+            "POST", f"/api/links/{lid}/cancel",
+            {"creator_token": chr(0x1F600)})
+        self.assertEqual(status, 403, (status, body))
+        raw = json.dumps(
+            {"creator_token": "bad" + chr(0xD800) + "tok"}).encode()
+        status, body = self.b.request(
+            "POST", f"/api/links/{lid}/cancel", raw=raw)
+        self.assertEqual(status, 403, (status, body))
+        self.assertNotIn("non-ASCII", json.dumps(body))
+
     def test_oversized_body_is_413(self):
         raw = json.dumps({"title": "A" * 300000, "content": "x",
                           "price_shannons": 100}).encode()
@@ -605,6 +660,20 @@ class EdgeConfigTests(unittest.TestCase):
                 self.assertIn("FIBERGATE_DB", out)
                 self.assertIn("empty", out)
                 self.assertNotIn("Traceback", out)
+
+    def test_memory_db_fails_friendly(self):
+        # FIBERGATE_DB=":memory:" is sqlite in-memory storage: the
+        # server looks healthy but every link vanishes on restart —
+        # the same silent loss as the empty value above.
+        env = dict(os.environ, FIBERGATE_PORT=str(free_port()),
+                   FIBERGATE_DB=":memory:")
+        p = subprocess.run([sys.executable, str(BACKEND)], env=env,
+                           capture_output=True, text=True, timeout=15)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("FIBERGATE_DB", out)
+        self.assertIn(":memory:", out)
+        self.assertNotIn("Traceback", out)
 
     def test_db_directory_path_fails_friendly(self):
         env = dict(os.environ, FIBERGATE_PORT=str(free_port()),

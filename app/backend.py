@@ -102,6 +102,13 @@ if not DB_PATH.strip():
     sys.exit("error: FIBERGATE_DB is set but empty — point it at a "
              "writable file path, e.g. FIBERGATE_DB=app/data/fibergate.db "
              "(or unset it to use that default)")
+if DB_PATH == ":memory:":
+    # In-memory storage vanishes on close — the same silent restart
+    # loss as the empty case above. Fail loud; unset for the default.
+    sys.exit("error: FIBERGATE_DB=':memory:' keeps links only in RAM "
+             "and loses them on restart — point it at a writable file "
+             "path, e.g. FIBERGATE_DB=app/data/fibergate.db "
+             "(or unset it to use that default)")
 INVOICE_EXPIRY_SECONDS = 3600
 WATCH_INTERVAL_SECONDS = 10
 MAX_BODY_BYTES = 256 * 1024
@@ -515,14 +522,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/links":
                 body = self._read_json()
-                title = str(body.get("title") or "").strip()
-                content = str(body.get("content") or "")
+                # Non-string title/content (123, ["x"], True, ...) must
+                # be rejected, not str()-coerced into stored repr text
+                # like "['x']" — same strictness as price_shannons.
+                title = body.get("title")
+                title = title.strip() if isinstance(title, str) else ""
+                content = body.get("content")
+                if not isinstance(content, str):
+                    content = ""
                 price = body.get("price_shannons")
                 if not title or len(title) > MAX_TITLE:
                     self._send(400, {"error": "title required, max 200 chars"})
                     return
                 if not content or len(content) > MAX_CONTENT:
                     self._send(400, {"error": "content required, max 100000 chars"})
+                    return
+                try:
+                    # Lone surrogates (\\ud800 JSON escapes) pass
+                    # isinstance/len checks but sqlite cannot store
+                    # them; reject as a friendly 400, not a 500.
+                    title.encode("utf-8")
+                    content.encode("utf-8")
+                except UnicodeEncodeError:
+                    self._send(400, {"error": "title and content must be "
+                                     "valid UTF-8 text"})
                     return
                 if not isinstance(price, int) or isinstance(price, bool) \
                         or price <= 0 or price > MAX_PRICE_SHANNONS:
@@ -631,9 +654,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     self._send(404, {"error": "link not found"})
                     return
-                token = str(body.get("creator_token") or "")
+                token = body.get("creator_token")
+                # Compare as bytes: compare_digest on str raises
+                # TypeError for non-ASCII tokens (emoji, lone
+                # surrogates), which must be a plain 403, not a 500.
+                token_bytes = (token.encode("utf-8", "surrogatepass")
+                               if isinstance(token, str) else b"")
                 if not row["creator_token"] or not secrets.compare_digest(
-                        token, row["creator_token"]):
+                        token_bytes, row["creator_token"].encode("utf-8")):
                     self._send(403, {"error": "creator_token required"})
                     return
                 with DB_LOCK:
