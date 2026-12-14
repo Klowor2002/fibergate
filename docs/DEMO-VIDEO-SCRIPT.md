@@ -1,7 +1,9 @@
 # FiberGate — demo-video recording script
 
 Shot list for recording the submission demo video (owner-recorded;
-nothing in this file is a video or a link to one).
+nothing in this file is a video or a link to one). For the 60–90s
+submission cut (80s), use `docs/SUBMISSION-PACK.md` §2 — Track A below
+runs to 1:40 and is kept as the longer reference shot list.
 
 Video URL (owner: paste the recorded URL here before submitting):
 
