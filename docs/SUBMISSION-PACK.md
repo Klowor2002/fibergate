@@ -13,7 +13,7 @@ from it (80-second cut). §3 is the judge cold-clone path with timings
 limitations list — do not delete claims' caveats when copying §1.
 
 > Testnet demo only, no real funds. Backend binds `127.0.0.1` only
-> (`app/backend.py:706`). No wallet, private key, seed, API key, or `.env`
+> (`app/backend.py:756`). No wallet, private key, seed, API key, or `.env`
 > is needed, requested, or recorded in this pack; session values
 > (link id, creator token, invoice, payment hash) are placeholders.
 
@@ -174,7 +174,7 @@ exists (no `package.json`, `requirements.txt`, or `pyproject.toml`).
 | 1. Clone | `git clone https://github.com/Klowor2002/fibergate.git && cd fibergate` | clean tree at default branch | ~1.2s (network-dependent) |
 | 2. This head (pre-merge only) | `git checkout judge-walk-validation-fixes` | `30fd6e7` | ~0.04s |
 | 3. Compile check | `python3 -m py_compile app/backend.py demo_e2e.py tests/test_backend_smoke.py tests/test_demo_e2e_cold.py` | no output, exit 0 | ~0.11s |
-| 4. Full suite | `python3 -m unittest discover -s tests -v` | `Ran 34 tests in <seconds>s` + `OK` | 11.1s wall (suite: 10.883s), **34 pass / 0 fail** |
+| 4. Full suite | `python3 -m unittest discover -s tests -v` | `Ran 34 tests in <seconds>s` + `OK` at `30fd6e7` (current final suite: `Ran 39 tests`) | 11.1s wall (suite: 10.883s), **34 pass / 0 fail** |
 | 5. Mock paid-flow proof (optional, on camera) | `python3 -m unittest discover -s tests -k test_mint_pay_unlock_flow_and_cross_link_guard -v` | 1 test `ok`, `OK` | ~1.8s wall (1.744s) |
 | 6. Boot (no node) | `FIBERGATE_DB=/tmp/fibergate-demo.db python3 app/backend.py` (Terminal 1) | `FiberGate backend on http://127.0.0.1:8080 …` + one-line `Warning: Fiber node not reachable … GET /health reports ok:false.` | listening <1s |
 | 7. Health | `curl -s http://127.0.0.1:8080/health` | HTTP 200 `{"ok": false, "fnn_error": "fnn unreachable at http://127.0.0.1:8227 (…)", "currency": "Fibt"}` | instant (loopback) |
@@ -199,7 +199,7 @@ alternate port `FIBERGATE_PORT=8081` verified the same way.
    + funded channel (`demo_e2e.py`, runbook §5). Backend `fnn v0.10.1`
    live claims are maintainer-dated (2026-12-06 RPC surface in
    `app/backend.py:7-15`; explicit-router payment 2026-12-12 in
-   `demo_e2e.py:166-169`), not independently re-proofed here.
+   `demo_e2e.py:166-184`), not independently re-proofed here.
 2. **Loopback demo, not a hosted service.** Binds `127.0.0.1` only, no
    TLS, no accounts/sessions/auth beyond the per-link creator token. The
    dashboard is unauthenticated: anyone who can reach the port can list
@@ -231,7 +231,7 @@ alternate port `FIBERGATE_PORT=8081` verified the same way.
    "Python 3.9+" is compatibility intent (stdlib-only, no post-3.9
    syntax deliberate), not a verified 3.9 matrix.
 8. **Single-process server.** One SQLite connection behind a global lock
-   (`app/backend.py:183-239`); not multi-instance/multi-worker. Watcher
+   (`app/backend.py:183-247`); not multi-instance/multi-worker. Watcher
    polls open invoices every 10s, paywall every 5s — unlock/dashboard
    freshness is seconds-scale, not instant.
 9. **Submission items still open (owner).** No LICENSE file;
@@ -274,8 +274,8 @@ pass/fail counts, no placeholders:
   `test_mint_pay_unlock_flow_and_cross_link_guard` 1/1 OK (1.731s) plus
   the three #10 expiry tests 3/3 OK singled (10.573s / 10.575s / 13.580s).
   Present-tense suite counts above updated 34→38 for the consolidated
-  tree; the §3/§5 measurements above remain the historical log for head
-  `30fd6e7` (#8). Supersession of #2–#5 (ancestry + diffs) is tabled in
+  tree and 38→39 for PR #12; the §3/§5 measurements above remain the
+  historical log for head `30fd6e7` (#8). Supersession of #2–#5 (ancestry + diffs) is tabled in
   the consolidated PR body. MCP proposals re-requested 2026-12-14
   (Review-and-add, not waited on): Playwright setup
   `01M9TFB85YEZN5899S53Z42AJZ`, Context7 setup
