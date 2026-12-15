@@ -19,8 +19,13 @@ actually makes sense.
 2. **Open** — a buyer opening `/l/<id>` gets a **fresh Fiber invoice minted
    for them alone** (`POST /api/links/<id>/invoice` → `new_invoice` on the
    seller's fnn node, currency `Fibt` on testnet).
-3. **Pay** — the buyer pays from any Fiber wallet/node
-   (`fnn-cli payment send_payment --invoice <invoice>`). Settlement travels
+3. **Pay** — the buyer pays from any Fiber wallet/node. With a
+   gossip-routable channel that is plain
+   `fnn-cli payment send_payment --invoice <invoice>`. For a private
+   loopback two-node demo the channel is not in the gossip graph (plain
+   route-building sees max outbound liquidity 0), so `demo_e2e.py` pays
+   with an explicit 1-hop router instead (`build_router` +
+   `send_payment_with_router`; proven 2026-12-12). Settlement travels
    over the payment channel; no on-chain transaction per purchase.
 4. **Unlock** — the paywall polls `GET /api/links/<id>/status?ph=<payment_hash>`;
    once the invoice is `Paid`/`Settled`, `GET /api/links/<id>/content?ph=…`
@@ -53,9 +58,9 @@ funded channel, and testnet CKB from the
 ```bash
 cd app
 python3 backend.py            # http://127.0.0.1:8080
-# (python3 app/backend.py from the repo root works too. Python 3.9+,
-# stdlib only — nothing to install. The SQLite DB is auto-created
-# at app/data/fibergate.db on first run.)
+# (python3 app/backend.py from the repo root works too. Python 3.9+
+# intended, verified on 3.12/3.13; stdlib only — nothing to install.
+# The SQLite DB is auto-created at app/data/fibergate.db on first run.)
 ```
 
 Env: `FNN_RPC_URL` (default `http://127.0.0.1:8227`),
@@ -72,12 +77,13 @@ shows the payment and earned total.
 Cloned fresh with **no fnn node running**? The backend still boots and most
 of the product is verifiable; only invoice minting needs the node. On
 startup the backend prints a one-line warning when fnn is unreachable
-instead of failing.
+instead of failing. Step-by-step verified commands and expected outputs:
+[`docs/JUDGE-RUNBOOK.md`](docs/JUDGE-RUNBOOK.md).
 
 | Without an fnn node | With fnn on 127.0.0.1:8227 |
 |---|---|
 | UI loads, create-link form works (`201` + link URL + creator token) | everything above, plus invoice minting |
-| `GET /health` → `200 {"ok": false, "fnn_error": "fnn unreachable at …"}` | `GET /health` → `200 {"ok": true, "fnn_pubkey": …}` |
+| `GET /health` → `200 {"ok": false, "fnn_error": "fnn unreachable at …", "currency": "Fibt"}` | `GET /health` → `200 {"ok": true, "fnn_pubkey": …, "currency": "Fibt"}` |
 | Dashboard lists links / paid counts | dashboard also counts settled payments |
 | `POST /api/links/<id>/invoice` → `502` with a plain-English "Fiber node unreachable" error (the paywall page shows the same in human words and keeps retrying) | `201` fresh per-buyer invoice; pay → `Paid`/`Settled` → content unlocks |
 
@@ -99,12 +105,26 @@ needed):
 python3 -m unittest discover -s tests -v
 ```
 
+GitHub Actions runs the same suite on push and pull requests
+(Python 3.12 and 3.13; see `.github/workflows/tests.yml`).
+
 ## Troubleshooting
 
 - **"port already in use" / address-bind error** — something else holds
   8080. Run `FIBERGATE_PORT=8081 python3 backend.py` and browse
   `http://127.0.0.1:8081`. A non-numeric/out-of-range `FIBERGATE_PORT`
   exits immediately with a hint like this instead of a traceback.
+- **Backend exits naming `FIBERGATE_DB`, or `/health` says fnn
+  unreachable at a URL that looks wrong** — `FIBERGATE_DB` must point at
+  a writable file path (a bare filename like `fibergate.db` works; a
+  directory, an *empty* value, or `:memory:` does not — those exit
+  with a hint, because SQLite would otherwise use throwaway/in-memory
+  storage and silently lose all links on restart; unset it for the
+  default),
+  and `FNN_RPC_URL` must be a full URL such as
+  `http://127.0.0.1:8227`. Both fail friendly: startup exits with a
+  one-line hint instead of a traceback, and a bad RPC URL makes
+  `/health` report `ok: false` instead of erroring.
 - **Page loads blank / shows the create form from a `/l/<id>` link, or
   assets 404** — browse via the backend (`http://127.0.0.1:8080/...`),
   never open `app/frontend/index.html` as a `file://` page (asset URLs
@@ -131,13 +151,21 @@ python3 -m unittest discover -s tests -v
   link's open invoices on the node.
 - Input caps: title ≤ 200 chars, content ≤ 100 k chars, price a positive
   integer ≤ 10,000 CKB (booleans rejected), request body ≤ 256 KB,
-  ≤ 50 open invoices per link.
+  ≤ 50 open invoices per link (invoices past their 3600s mint expiry
+  stop counting toward the cap; the watcher marks such an invoice
+  `Expired` only after the node confirms it unpaid — while RPC is
+  failing the row stays `Open`, so a payment that settled before
+  expiry still reconciles to `Paid` instead of being expired away).
 - All SQL parameterized; static file serving is a fixed whitelist.
-- Node failures are mapped, not leaked: fnn unreachable → `502` with a
-  plain-English message (no raw socket/urllib text to clients);
-  malformed JSON → `400`, oversized body → `413`.
+- Node failures are mapped, not leaked: invoice minting with fnn
+  unreachable → `502` with a plain-English `error` only (no raw
+  socket/urllib `detail` field to clients; the operator diagnostic
+  reason appears only in `GET /health`'s `fnn_error` on this
+  loopback-bound service); malformed or non-object JSON → `400`,
+  oversized body → `413`.
 
 ## Status
 
 Testnet demo. No real funds anywhere. Built solo for the hackathon window
-(4–18 Dec 2026).
+(4–18 Dec 2026). Recording script for the demo video:
+[`docs/DEMO-VIDEO-SCRIPT.md`](docs/DEMO-VIDEO-SCRIPT.md).

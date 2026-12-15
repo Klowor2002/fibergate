@@ -40,7 +40,8 @@ Endpoints (all JSON):
 
 Env: FNN_RPC_URL (default http://127.0.0.1:8227), FIBERGATE_CURRENCY
 (default Fibt), FIBERGATE_PORT (default 8080), FIBERGATE_DB (default
-<app dir>/data/fibergate.db). Binds 127.0.0.1 only.
+<app dir>/data/fibergate.db; set-but-empty is a startup error, not
+the default — unset it instead). Binds 127.0.0.1 only.
 """
 import json
 import mimetypes
@@ -92,6 +93,22 @@ class BodyTooLarge(ValueError):
 class BodyInvalid(ValueError):
     pass
 DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
+if not DB_PATH.strip():
+    # os.environ.get returns "" for a set-but-empty variable (not the
+    # default), and sqlite3.connect("") opens a temporary database
+    # deleted on close — links, creator tokens and invoices would
+    # silently vanish on restart while the server looks healthy.
+    # Fail loud like FIBERGATE_PORT above; unset for the default path.
+    sys.exit("error: FIBERGATE_DB is set but empty — point it at a "
+             "writable file path, e.g. FIBERGATE_DB=app/data/fibergate.db "
+             "(or unset it to use that default)")
+if DB_PATH == ":memory:":
+    # In-memory storage vanishes on close — the same silent restart
+    # loss as the empty case above. Fail loud; unset for the default.
+    sys.exit("error: FIBERGATE_DB=':memory:' keeps links only in RAM "
+             "and loses them on restart — point it at a writable file "
+             "path, e.g. FIBERGATE_DB=app/data/fibergate.db "
+             "(or unset it to use that default)")
 INVOICE_EXPIRY_SECONDS = 3600
 WATCH_INTERVAL_SECONDS = 10
 MAX_BODY_BYTES = 256 * 1024
@@ -112,11 +129,17 @@ MAX_PRICE_SHANNONS = 10_000 * 10**8  # 10,000 CKB
 def fnn_rpc(method, params, timeout=30):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                        "params": params}).encode()
-    req = urllib.request.Request(FNN_RPC_URL, data=body,
-                                 headers={"Content-Type": "application/json"})
     try:
+        req = urllib.request.Request(FNN_RPC_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
+    except ValueError as e:
+        # Malformed FNN_RPC_URL (e.g. no scheme) raises ValueError, not
+        # URLError. Map it like an unreachable node so /health stays a
+        # friendly ok:false instead of a 500 leaking the raw error.
+        raise FnnUnavailable(
+            "invalid URL (expected e.g. http://127.0.0.1:8227)") from e
     except urllib.error.URLError as e:
         # e.reason is the short cause ("Connection refused", ...); never
         # surface the raw "<urlopen error ...>" text to API clients.
@@ -158,7 +181,9 @@ def fnn_cancel_invoice(payment_hash):
 
 # ---------- store ----------
 def db():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS links (
@@ -201,11 +226,24 @@ def db():
         created_at INTEGER NOT NULL,
         paid_at INTEGER
     )""")
+    # 'Expired' is only ever written after the node confirmed the
+    # invoice unpaid (see watch_loop), but rows marked Expired by an
+    # older build — which flipped rows locally without asking the
+    # node — must not stay stranded outside the watcher across a
+    # restart. Re-queue them as Open; the watcher then reconciles
+    # each against the node (Paid if the money landed before
+    # expiry, Expired again only on a node-confirmed unpaid answer).
+    conn.execute("UPDATE invoices SET status='Open' WHERE status='Expired'")
     conn.commit()
     return conn
 
 
-DB = db()
+try:
+    DB = db()
+except (OSError, sqlite3.Error) as e:
+    sys.exit(f"error: cannot open FIBERGATE_DB={DB_PATH!r} ({e}) — "
+             f"point it at a writable file path, e.g. "
+             f"FIBERGATE_DB=app/data/fibergate.db")
 DB_LOCK = threading.Lock()
 
 
@@ -227,13 +265,19 @@ def get_link(link_id):
                           (link_id,)).fetchone()
 
 
-def refresh_invoice(inv):
-    """Ask fnn for the live invoice status; persist any change."""
+def _refresh_invoice(inv):
+    """Ask fnn for the live invoice status; persist any change.
+
+    Returns (row, contacted). contacted is True only when the node
+    answered with a usable status string — callers must not treat
+    an unreachable/erroring node as proof an invoice is unpaid."""
     try:
         live = fnn_get_invoice(inv["payment_hash"])
+        status = live.get("status") if isinstance(live, dict) else None
     except Exception:
-        return inv  # fnn unreachable: keep last known status
-    status = live.get("status", inv["status"])
+        return inv, False  # fnn unreachable: keep last known status
+    if not isinstance(status, str):
+        return inv, False
     if status != inv["status"]:
         with DB_LOCK:
             paid_at = int(time.time()) if status in PAID_STATUSES \
@@ -244,7 +288,12 @@ def refresh_invoice(inv):
             DB.commit()
             inv = DB.execute("SELECT * FROM invoices WHERE payment_hash=?",
                              (inv["payment_hash"],)).fetchone()
-    return inv
+    return inv, True
+
+
+def refresh_invoice(inv):
+    row, _contacted = _refresh_invoice(inv)
+    return row
 
 
 def watch_loop():
@@ -256,7 +305,34 @@ def watch_loop():
                 rows = DB.execute(
                     "SELECT * FROM invoices WHERE status='Open'").fetchall()
             for row in rows:
-                refresh_invoice(row)
+                # Expiry eligibility is decided BEFORE the RPC: the
+                # node samples its answer sometime after this
+                # instant, so a row already past expiry now was
+                # already past expiry when sampled Open. Deciding
+                # after the RPC returns would let a slow,
+                # pre-expiry-sampled Open answer retire an invoice
+                # that settled before expiry in the meantime.
+                deadline = int(time.time()) - INVOICE_EXPIRY_SECONDS
+                refreshed, contacted = _refresh_invoice(row)
+                # Local expiry, applied only to node-confirmed
+                # unpaid rows: the node answered Open and the row
+                # was past expiry when the answer was sampled, so
+                # the money had not landed as of that answer and
+                # the row can leave the watcher as Expired. A Paid
+                # answer already moved the row to Paid above, and
+                # an unreachable/erroring node (contacted=False)
+                # proves nothing — such rows stay Open and keep
+                # reconciling, so a payment that settled before
+                # expiry while RPC was down still lands as Paid
+                # instead of being expired away locally.
+                if contacted and refreshed["status"] == "Open" and \
+                        refreshed["created_at"] <= deadline:
+                    with DB_LOCK:
+                        DB.execute(
+                            "UPDATE invoices SET status='Expired' "
+                            "WHERE payment_hash=? AND status='Open'",
+                            (refreshed["payment_hash"],))
+                        DB.commit()
         except Exception:
             pass
         time.sleep(WATCH_INTERVAL_SECONDS)
@@ -285,9 +361,12 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY_BYTES:
             raise BodyTooLarge("body too large")
         try:
-            return json.loads(self.rfile.read(length) or b"{}")
+            parsed = json.loads(self.rfile.read(length) or b"{}")
         except ValueError:
             raise BodyInvalid("request body is not valid JSON")
+        if not isinstance(parsed, dict):
+            raise BodyInvalid("request body must be a JSON object")
+        return parsed
 
     def _health_payload(self):
         try:
@@ -303,17 +382,34 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": False, "fnn_error": e.detail,
                     "currency": CURRENCY}
 
+    def _frontend_file(self, parsed):
+        """Static frontend file for this path, or None.
+
+        Paywall URLs are exactly /l/<id> with an optional trailing slash —
+        the only shape the frontend paywall regex (app.js) matches.
+        Serving index.html for deeper paths would show the create form
+        at a paywall URL judges were sent, so those 404 instead.
+        """
+        parts = [p for p in parsed.path.split("/") if p]
+        if parsed.path == "/":
+            return "index.html"
+        if len(parts) == 2 and parts[0] == "l" and parts[1] and all(
+                (ch.isascii() and ch.isalnum()) or ch in "_-"
+                for ch in parts[1]):
+            return "index.html"
+        if len(parts) == 1 and parts[0] in ("index.html", "app.js",
+                                            "style.css"):
+            return parts[0]
+        return None
+
     def do_GET(self):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         qs = parse_qs(parsed.query)
         try:
             # Static frontend (app/frontend/). /l/<id> serves the paywall page.
-            if parsed.path == "/" or parsed.path.startswith("/l/") \
-                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
-                                                         "style.css")):
-                fname = "index.html" if parsed.path in ("/",) \
-                    or parsed.path.startswith("/l/") else parts[0]
+            fname = self._frontend_file(parsed)
+            if fname:
                 fpath = os.path.join(HERE, "frontend", fname)
                 if os.path.isfile(fpath):
                     with open(fpath, "rb") as f:
@@ -384,12 +480,34 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, {"id": link_id, "status": inv["status"],
                                      "paid_at": inv["paid_at"]})
                     return
-                if inv["status"] not in PAID_STATUSES:
-                    self._send(402, {"error": "not paid",
-                                     "status": inv["status"]})
+                # Re-read lifecycle + invoice under DB_LOCK after the
+                # blocking refresh: a creator cancel that landed during
+                # the RPC must not be missed (the row loaded above is
+                # pre-refresh). Cancel commits its link update under the
+                # same lock, so this snapshot is atomic w.r.t. cancel.
+                with DB_LOCK:
+                    fresh = DB.execute(
+                        "SELECT * FROM links WHERE id=?",
+                        (link_id,)).fetchone()
+                    fresh_inv = DB.execute(
+                        "SELECT * FROM invoices WHERE payment_hash=? "
+                        "AND link_id=?", (ph, link_id)).fetchone()
+                if not fresh:
+                    self._send(404, {"error": "link not found"})
                     return
-                out = link_to_public(row)
-                out["content"] = row["content"]
+                if fresh["status"] != "Active":
+                    self._send(410, {"error": "link is not active",
+                                     "status": fresh["status"]})
+                    return
+                if not fresh_inv \
+                        or fresh_inv["status"] not in PAID_STATUSES:
+                    self._send(402, {"error": "not paid",
+                                     "status": (fresh_inv["status"]
+                                                if fresh_inv
+                                                else inv["status"])})
+                    return
+                out = link_to_public(fresh)
+                out["content"] = fresh["content"]
                 self._send(200, out)
                 return
             self._send(404, {"error": "not found"})
@@ -414,11 +532,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 return
-            if parsed.path == "/" or parsed.path.startswith("/l/") \
-                    or (len(parts) == 1 and parts[0] in ("index.html", "app.js",
-                                                         "style.css")):
-                fname = "index.html" if parsed.path in ("/",) \
-                    or parsed.path.startswith("/l/") else parts[0]
+            fname = self._frontend_file(parsed)
+            if fname:
                 fpath = os.path.join(HERE, "frontend", fname)
                 if os.path.isfile(fpath):
                     self.send_response(200)
@@ -453,14 +568,30 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/links":
                 body = self._read_json()
-                title = str(body.get("title") or "").strip()
-                content = str(body.get("content") or "")
+                # Non-string title/content (123, ["x"], True, ...) must
+                # be rejected, not str()-coerced into stored repr text
+                # like "['x']" — same strictness as price_shannons.
+                title = body.get("title")
+                title = title.strip() if isinstance(title, str) else ""
+                content = body.get("content")
+                if not isinstance(content, str):
+                    content = ""
                 price = body.get("price_shannons")
                 if not title or len(title) > MAX_TITLE:
                     self._send(400, {"error": "title required, max 200 chars"})
                     return
                 if not content or len(content) > MAX_CONTENT:
                     self._send(400, {"error": "content required, max 100000 chars"})
+                    return
+                try:
+                    # Lone surrogates (\\ud800 JSON escapes) pass
+                    # isinstance/len checks but sqlite cannot store
+                    # them; reject as a friendly 400, not a 500.
+                    title.encode("utf-8")
+                    content.encode("utf-8")
+                except UnicodeEncodeError:
+                    self._send(400, {"error": "title and content must be "
+                                     "valid UTF-8 text"})
                     return
                 if not isinstance(price, int) or isinstance(price, bool) \
                         or price <= 0 or price > MAX_PRICE_SHANNONS:
@@ -511,9 +642,20 @@ class Handler(BaseHTTPRequestHandler):
                                      "status": row["status"]})
                     return
                 with DB_LOCK:
+                    # Exclude invoices past their mint expiry from the
+                    # cap count, but do NOT overwrite their status: a
+                    # payment may have settled before expiry while RPC
+                    # refreshes were failing (node unreachable), and
+                    # the watcher (Open rows only) must keep
+                    # reconciling such rows to Paid. Counting only
+                    # unexpired Open rows still unblocks minting after
+                    # 50 abandoned mints ("retry shortly" becomes true
+                    # once the expiry has passed).
                     open_n = DB.execute(
                         "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
-                        "AND status='Open'", (link_id,)).fetchone()["n"]
+                        "AND status='Open' AND created_at>?",
+                        (link_id,
+                         int(time.time()) - INVOICE_EXPIRY_SECONDS)).fetchone()["n"]
                 if open_n >= MAX_OPEN_INVOICES_PER_LINK:
                     self._send(429, {"error": "too many open invoices for "
                                               "this link; retry shortly"})
@@ -522,18 +664,18 @@ class Handler(BaseHTTPRequestHandler):
                     invoice_address, payment_hash = fnn_new_invoice(
                         row["price_shannons"],
                         f"FiberGate: {row['title'][:120]}")
-                except FnnUnavailable as e:
+                except FnnUnavailable:
+                    # Plain-English only: no raw OS/urllib detail field
+                    # to clients (/health carries the operator detail).
                     self._send(502, {
                         "error": f"Fiber node unreachable at {FNN_RPC_URL} "
                                  f"— start the fnn node (see README) and "
                                  f"retry. Creating links and the dashboard "
-                                 f"still work without it.",
-                        "detail": e.detail})
+                                 f"still work without it."})
                     return
-                except FnnError as e:
+                except FnnError:
                     self._send(502, {
-                        "error": "Fiber node could not mint an invoice",
-                        "detail": e.detail})
+                        "error": "Fiber node could not mint an invoice"})
                     return
                 now = int(time.time())
                 with DB_LOCK:
@@ -558,9 +700,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     self._send(404, {"error": "link not found"})
                     return
-                token = str(body.get("creator_token") or "")
+                token = body.get("creator_token")
+                # Compare as bytes: compare_digest on str raises
+                # TypeError for non-ASCII tokens (emoji, lone
+                # surrogates), which must be a plain 403, not a 500.
+                token_bytes = (token.encode("utf-8", "surrogatepass")
+                               if isinstance(token, str) else b"")
                 if not row["creator_token"] or not secrets.compare_digest(
-                        token, row["creator_token"]):
+                        token_bytes, row["creator_token"].encode("utf-8")):
                     self._send(403, {"error": "creator_token required"})
                     return
                 with DB_LOCK:
@@ -573,8 +720,12 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     with DB_LOCK:
+                        # Guard on Open: a watcher refresh that
+                        # reconciled this invoice to Paid after the
+                        # select above must not be overwritten to
+                        # Cancelled here — settled money stays settled.
                         DB.execute("UPDATE invoices SET status='Cancelled' "
-                                   "WHERE payment_hash=?",
+                                   "WHERE payment_hash=? AND status='Open'",
                                    (inv["payment_hash"],))
                         DB.commit()
                 with DB_LOCK:
