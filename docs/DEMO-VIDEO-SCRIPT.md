@@ -32,7 +32,7 @@ Video URL (owner: paste the recorded URL here before submitting):
 ```bash
 git clone https://github.com/Klowor2002/fibergate.git
 cd fibergate
-python3 -m unittest discover -s tests -v   # expect: Ran 38 tests, OK
+python3 -m unittest discover -s tests -v   # expect: Ran 39 tests, OK
 ```
 
 Then start the backend exactly as the runbook (§2) says, on a free

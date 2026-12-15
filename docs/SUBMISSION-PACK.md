@@ -48,7 +48,7 @@ A creator creates a link with a title, content text, and a price in shannons (PO
 
 Why per-buyer invoices: an invoice's payment_hash is decodable from the invoice itself, so one shared invoice per link would let every later visitor reuse the first buyer's payment hash and unlock for free. Minting a fresh invoice per buyer makes each unlock cost one real payment (app/backend.py unlock model, cross-link guarded in the test suite).
 
-No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (38 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow.
+No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (39 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow.
 
 The live two-node testnet demo (demo_e2e.py, explicit 1-hop router because a private loopback channel is not in the gossip graph) needs the maintainer's private fnn stack and a funded channel; it is not part of a fresh clone. Mock-track results must never be presented as a live channel payment.
 ```
@@ -60,7 +60,7 @@ Backend: Python (stdlib only, no dependencies to install) — http.server Thread
 Frontend: vanilla HTML/CSS/JS, no build step, no package.json.
 Payments: Fiber Network payment channels on CKB testnet (currency Fibt); buyer pays from their own Fiber wallet/node (e.g. fnn-cli payment send_payment --invoice ... on a gossip-routable channel).
 Demo driver: demo_e2e.py (maintainer two-node loopback stack; explicit-router payment for a private channel).
-Tests/CI: Python unittest suite (38 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
+Tests/CI: Python unittest suite (39 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
 Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverless deployment: the service is a loopback-only local server by design.
 ```
 
