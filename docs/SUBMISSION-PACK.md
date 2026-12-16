@@ -120,7 +120,7 @@ close card — the mock track is never a live payment.
 ```bash
 git clone https://github.com/Klowor2002/fibergate.git
 cd fibergate
-git checkout judge-walk-validation-fixes   # only until this stack merges; after merge, clone alone is enough
+# stay on the default branch (master): the clone alone is enough — do not check out any pre-merge stack branch
 rm -f /tmp/fibergate-demo.db
 FIBERGATE_DB=/tmp/fibergate-demo.db FIBERGATE_PORT=8080 python3 app/backend.py
 # terminal 2 stays free for curl/tests; terminal 1 must show:
@@ -172,7 +172,7 @@ exists (no `package.json`, `requirements.txt`, or `pyproject.toml`).
 | Step | Exact command | Expected | Measured |
 |---|---|---|---|
 | 1. Clone | `git clone https://github.com/Klowor2002/fibergate.git && cd fibergate` | clean tree at default branch | ~1.2s (network-dependent) |
-| 2. This head (pre-merge only) | `git checkout judge-walk-validation-fixes` | `30fd6e7` | ~0.04s |
+| 2. Branch check | `git rev-parse --short HEAD` | default branch `master` (post-merge final tree — do not check out `judge-walk-validation-fixes`; that pre-merge head `30fd6e7` is historical, see §5) | instant |
 | 3. Compile check | `python3 -m py_compile app/backend.py demo_e2e.py tests/test_backend_smoke.py tests/test_demo_e2e_cold.py` | no output, exit 0 | ~0.11s |
 | 4. Full suite | `python3 -m unittest discover -s tests -v` | `Ran 34 tests in <seconds>s` + `OK` | 11.1s wall (suite: 10.883s), **34 pass / 0 fail** |
 | 5. Mock paid-flow proof (optional, on camera) | `python3 -m unittest discover -s tests -k test_mint_pay_unlock_flow_and_cross_link_guard -v` | 1 test `ok`, `OK` | ~1.8s wall (1.744s) |
