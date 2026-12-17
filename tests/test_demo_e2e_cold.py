@@ -37,6 +37,16 @@ class DemoE2EColdTests(unittest.TestCase):
                     # --check is read-only: no evidence log written.
                     self.assertFalse(
                         (Path(td) / "demo-evidence.log").exists())
+        # Cold-judge pack path: the §2 pre-flight and §3 step table must
+        # not send a post-merge judge to a pre-merge stack branch (that
+        # checkout rolls back to the stale 34-test head, §5 historical).
+        pack = (ROOT / "docs" / "SUBMISSION-PACK.md").read_text()
+        preflight = pack.split("### Pre-flight")[1].split("### Track A")[0]
+        judge_steps = pack.split("## 3.")[1].split("## 4.")[0]
+        self.assertNotIn("git checkout judge-walk-validation-fixes",
+                         preflight)
+        self.assertNotIn("git checkout judge-walk-validation-fixes",
+                         judge_steps)
 
 
 if __name__ == "__main__":
