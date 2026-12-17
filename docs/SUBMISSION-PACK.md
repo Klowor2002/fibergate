@@ -76,7 +76,7 @@ Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverle
 **Demo video URL**
 
 ```text
-[owner: paste the recorded video URL here — record with §2, then paste the real URL]
+https://github.com/Klowor2002/fibergate/releases/download/hackathon-submit-2026-12-17/fibergate-demo-v2.mp4
 ```
 
 **Repository / homepage / licence (owner items — verified empty/absent 2026-12-14)**
@@ -84,7 +84,7 @@ Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverle
 ```text
 Repo: https://github.com/Klowor2002/fibergate
 Homepage: leave blank — loopback-only by design, no hosted deployment to link.
-LICENSE: none in repo (GitHub licenseInfo: null). Owner/legal must pick one before submitting; do not let a tool choose by default.
+LICENSE: MIT (LICENSE file in repo root, added 2026-12-17).
 Suggested GitHub About description: FiberGate — paid links on Fiber payment channels (CKB testnet). CKBoost hackathon entry.
 Suggested topics: ckb, fiber-network, nervos, payment-channels, micropayments, hackathon
 (GitHub About description/topics/homepage were verified empty via gh repo view on 2026-12-14.)
