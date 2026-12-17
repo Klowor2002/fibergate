@@ -41,10 +41,27 @@ Endpoints (all JSON):
 Env: FNN_RPC_URL (default http://127.0.0.1:8227), FIBERGATE_CURRENCY
 (default Fibt), FIBERGATE_PORT (default 8080), FIBERGATE_DB (default
 <app dir>/data/fibergate.db; set-but-empty is a startup error, not
-the default — unset it instead). Binds 127.0.0.1 only.
+the default — unset it instead), FIBERGATE_ALLOWED_HOSTS (comma-
+separated extra Host names; loopback names are always allowed).
+Binds 127.0.0.1 only.
+
+Hardening (round 2, 2026-12-17, hostile-judge pass):
+  - Host allowlist on every request (DNS rebinding) and Origin check on
+    POST (cross-site form/fetch CSRF); body-bearing POSTs must be
+    Content-Type: application/json (415 otherwise).
+  - Bounded everything a client or a node can grow: 15s per-connection
+    read timeout (408), 64 live request handlers (503 beyond), 1 MiB
+    fnn RPC answers, 200 links per dashboard page, unread request
+    bodies drained to a fixed budget so a 413/415/404 still reaches a
+    client that writes the whole body first.
+  - The 50-open-invoice cap is reserved atomically (DB rows + in-flight
+    mints under DB_LOCK) so parallel mints cannot race past it.
+  - Deeply nested JSON is a 400, not a 500 echoing the interpreter.
+  - No Python build in Server, nosniff/no-store/CSP on responses,
+    and no internal exception text in 500 bodies.
 """
+import ipaddress
 import json
-import mimetypes
 import os
 import secrets
 import sqlite3
@@ -91,6 +108,16 @@ class BodyTooLarge(ValueError):
 
 
 class BodyInvalid(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+class BodyUnsupported(ValueError):
+    pass
+
+
+class BodyTimeout(ValueError):
     pass
 DB_PATH = os.environ.get("FIBERGATE_DB", os.path.join(HERE, "data", "fibergate.db"))
 if not DB_PATH.strip():
@@ -124,16 +151,76 @@ MAX_TITLE = 200
 MAX_CONTENT = 100_000
 MAX_PRICE_SHANNONS = 10_000 * 10**8  # 10,000 CKB
 
+# ---------- request / network hardening ----------
+MAX_RPC_RESPONSE_BYTES = 1024 * 1024   # refuse runaway fnn answers
+MAX_CONCURRENT_REQUESTS = 64           # live request handlers; 503 beyond
+REQUEST_TIMEOUT_SECONDS = 15           # per-connection read timeout
+DRAIN_MAX_BYTES = 8 * 1024 * 1024      # unread body still absorbed
+DRAIN_SECONDS = 2.0                    # ... for at most this long
+DASHBOARD_LIMIT = 200                  # newest links per dashboard page
+STATIC_CONTENT_TYPES = {
+    "index.html": "text/html; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+    "style.css": "text/css; charset=utf-8",
+}
+CSP = ("default-src 'self'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'; object-src 'none'")
+
+
+def _hostname(value):
+    """Lowercased hostname from a Host/authority value ("" if unusable)."""
+    if not value:
+        return ""
+    value = value.strip().lower()
+    if value.startswith("["):              # [::1]:8080
+        end = value.find("]")
+        return value[1:end] if end > 0 else ""
+    if value.count(":") == 1:             # host:port
+        value = value.split(":", 1)[0]
+    return value.rstrip(".")
+
+
+def _host_allowed(value):
+    """True for loopback names plus FIBERGATE_ALLOWED_HOSTS entries.
+
+    A browser that resolves an attacker domain to 127.0.0.1 still
+    sends that domain in Host, so refusing non-loopback Host values is
+    what stops DNS rebinding against this loopback service.
+    """
+    name = _hostname(value)
+    if not name:
+        return False
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return name in EXTRA_ALLOWED_HOSTS
+
+
+EXTRA_ALLOWED_HOSTS = frozenset(
+    name for name in (
+        _hostname(h) for h in
+        os.environ.get("FIBERGATE_ALLOWED_HOSTS", "").split(","))
+    if name)
+
 
 # ---------- fnn JSON-RPC client ----------
 def fnn_rpc(method, params, timeout=30):
+    if urlparse(FNN_RPC_URL).scheme.lower() not in ("http", "https"):
+        # urllib would happily open file:// (or other schemes) here and
+        # hand back local file bytes as a "node answer". HTTP(S) only.
+        raise FnnUnavailable(
+            "invalid URL (expected e.g. http://127.0.0.1:8227)")
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
                        "params": params}).encode()
     try:
         req = urllib.request.Request(FNN_RPC_URL, data=body,
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            # Bounded read: a runaway/rogue node answer must not be
+            # able to grow this process without limit.
+            raw = resp.read(MAX_RPC_RESPONSE_BYTES + 1)
     except ValueError as e:
         # Malformed FNN_RPC_URL (e.g. no scheme) raises ValueError, not
         # URLError. Map it like an unreachable node so /health stays a
@@ -146,6 +233,9 @@ def fnn_rpc(method, params, timeout=30):
         raise FnnUnavailable(str(getattr(e, "reason", e))) from e
     except (OSError, TimeoutError) as e:
         raise FnnUnavailable(str(e) or "request timed out") from e
+    if len(raw) > MAX_RPC_RESPONSE_BYTES:
+        raise FnnError(f"fnn {method} returned more than "
+                       f"{MAX_RPC_RESPONSE_BYTES} bytes")
     try:
         payload = json.loads(raw or b"{}")
     except ValueError:
@@ -296,6 +386,45 @@ def refresh_invoice(inv):
     return row
 
 
+INFLIGHT_MINTS = {}
+
+
+def _reserve_mint_slot(link_id):
+    """Atomically reserve one of the link's open-invoice slots.
+
+    The mint RPC runs outside DB_LOCK, so counting DB rows alone let
+    parallel mints race past the cap (60 parallel POSTs minted 59
+    invoices). Unexpired Open rows plus in-flight reservations are
+    counted under the same lock the insert takes, so the cap holds.
+
+    Invoices past their mint expiry are excluded from the count but
+    their status is NOT overwritten: a payment may have settled before
+    expiry while RPC refreshes were failing, and the watcher (Open
+    rows only) must keep reconciling such rows to Paid. Excluding them
+    still unblocks minting after 50 abandoned mints.
+    """
+    with DB_LOCK:
+        open_n = DB.execute(
+            "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
+            "AND status='Open' AND created_at>?",
+            (link_id,
+             int(time.time()) - INVOICE_EXPIRY_SECONDS)).fetchone()["n"]
+        inflight = INFLIGHT_MINTS.get(link_id, 0)
+        if open_n + inflight >= MAX_OPEN_INVOICES_PER_LINK:
+            return False
+        INFLIGHT_MINTS[link_id] = inflight + 1
+        return True
+
+
+def _release_mint_slot(link_id):
+    with DB_LOCK:
+        left = INFLIGHT_MINTS.get(link_id, 0) - 1
+        if left > 0:
+            INFLIGHT_MINTS[link_id] = left
+        else:
+            INFLIGHT_MINTS.pop(link_id, None)
+
+
 def watch_loop():
     """Background watcher: poll every open invoice so the dashboard stays
     fresh even when nobody is polling a link page."""
@@ -340,29 +469,167 @@ def watch_loop():
 
 # ---------- HTTP ----------
 class Handler(BaseHTTPRequestHandler):
+    # Never advertise the Python build to clients.
+    server_version = "FiberGate"
+    sys_version = ""
+
+    def version_string(self):
+        return "FiberGate"
+
+    # StreamRequestHandler applies this to the connection: a client
+    # that opens a socket and then stalls (slowloris) cannot pin a
+    # request thread for longer than this.
+    timeout = REQUEST_TIMEOUT_SECONDS
+
     def log_message(self, *args):
         pass  # keep logs quiet; only method/path via explicit prints
+
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+
+    def handle_one_request(self):
+        self._head_only = False
+        self._body_read = 0
+        self._request_parsed = False
+        super().handle_one_request()
+        # A malformed request line is answered inside parse_request and
+        # never reaches a handler; it has no headers to drain.
+        headers = getattr(self, "headers", None)
+        if self._request_parsed and headers is not None:
+            try:
+                declared = int(headers.get("Content-Length") or 0)
+            except ValueError:
+                declared = 0
+            self._discard_unread_body(declared)
+
+    def parse_request(self):
+        self._request_parsed = True
+        return super().parse_request()
+
+    def _discard_unread_body(self, declared):
+        """Absorb a bounded slice of a request body we refused to read.
+
+        A client that writes the whole body before reading the response
+        (http.client and most HTTP libraries) otherwise sees a
+        connection reset instead of the 413/415/404 answer. The budget
+        is capped in both bytes and seconds, and the connection is
+        closed unless the body was absorbed in full, so this cannot be
+        used to make the server read unbounded data.
+        """
+        remaining = declared - self._body_read
+        if remaining <= 0:
+            return
+        budget = min(remaining, DRAIN_MAX_BYTES)
+        drained = 0
+        deadline = time.monotonic() + DRAIN_SECONDS
+        try:
+            self.connection.settimeout(0.5)
+            while budget > 0 and time.monotonic() < deadline:
+                chunk = self.rfile.read(min(65536, budget))
+                if not chunk:
+                    break
+                budget -= len(chunk)
+                drained += len(chunk)
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+        if drained < remaining:
+            self.close_connection = True
+
+    def _guard_request(self, check_origin=False):
+        """(status, payload) to refuse this request, or None to allow it."""
+        host = self.headers.get("Host")
+        if host is not None and not _host_allowed(host):
+            return 403, {
+                "error": f"Host header {host!r} is not allowed — browse "
+                         f"http://127.0.0.1:{PORT}/ (this server binds "
+                         f"loopback only) or add the name to "
+                         f"FIBERGATE_ALLOWED_HOSTS"}
+        if check_origin:
+            origin = self.headers.get("Origin")
+            if origin is not None and not self._origin_allowed(origin, host):
+                return 403, {
+                    "error": "cross-origin request refused — POST from "
+                             "this Origin is not accepted; use the "
+                             "FiberGate page itself, or a client that "
+                             "sends no Origin header (curl)"}
+        return None
+
+    def _origin_allowed(self, origin, host):
+        """True only for the page this server itself served.
+
+        Same-origin means the Origin's host:port equals the request's
+        Host header — not "any loopback origin", so another local
+        dev server cannot drive this API either. A reverse proxy that
+        rewrites Host is covered by listing its public name in
+        FIBERGATE_ALLOWED_HOSTS. "null" (sandboxed iframe, file://
+        page, opaque origin) is never same-origin: that is exactly
+        what an attacker page can produce.
+        """
+        if origin.strip().lower() == "null":
+            return False
+        parsed = urlparse(origin)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        if host and parsed.netloc.lower() == host.strip().lower():
+            return True
+        return _hostname(parsed.netloc) in EXTRA_ALLOWED_HOSTS
 
     def _send(self, code, obj):
         data = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
+        # API answers carry paid content and link metadata: never cache.
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def _read_json(self):
+        if self.headers.get("Transfer-Encoding"):
+            raise BodyInvalid("chunked request bodies are not supported — "
+                              "send Content-Length", 411)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             raise BodyInvalid("invalid Content-Length header")
+        if length < 0:
+            raise BodyInvalid("invalid Content-Length header")
         if length <= 0:
             return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0]
+        if ctype.strip().lower() != "application/json":
+            # A cross-site form or no-cors fetch can POST form-encoded
+            # or text/plain bodies without a preflight; JSON cannot be
+            # sent cross-origin without one, and this server answers no
+            # CORS preflight.
+            raise BodyUnsupported("request body must be sent with "
+                                  "Content-Type: application/json")
         if length > MAX_BODY_BYTES:
             raise BodyTooLarge("body too large")
         try:
-            parsed = json.loads(self.rfile.read(length) or b"{}")
-        except ValueError:
+            raw = self.rfile.read(length)
+        except (TimeoutError, OSError):
+            self._body_read = length  # answer and close; nothing to drain
+            self.close_connection = True
+            raise BodyTimeout("timed out reading the request body")
+        self._body_read = length
+        if len(raw) < length:
+            raise BodyInvalid("incomplete request body")
+        try:
+            parsed = json.loads(raw or b"{}")
+        except (ValueError, RecursionError):
+            # RecursionError: ~200 KB of nested arrays is under the body
+            # cap but blows the decoder's stack — a friendly 400, never
+            # a 500 echoing the interpreter's internal message.
             raise BodyInvalid("request body is not valid JSON")
         if not isinstance(parsed, dict):
             raise BodyInvalid("request body must be a JSON object")
@@ -397,8 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                 (ch.isascii() and ch.isalnum()) or ch in "_-"
                 for ch in parts[1]):
             return "index.html"
-        if len(parts) == 1 and parts[0] in ("index.html", "app.js",
-                                            "style.css"):
+        if len(parts) == 1 and parts[0] in STATIC_CONTENT_TYPES:
             return parts[0]
         return None
 
@@ -407,6 +673,10 @@ class Handler(BaseHTTPRequestHandler):
         parts = [p for p in parsed.path.split("/") if p]
         qs = parse_qs(parsed.query)
         try:
+            refusal = self._guard_request()
+            if refusal:
+                self._send(*refusal)
+                return
             # Static frontend (app/frontend/). /l/<id> serves the paywall page.
             fname = self._frontend_file(parsed)
             if fname:
@@ -415,12 +685,15 @@ class Handler(BaseHTTPRequestHandler):
                     with open(fpath, "rb") as f:
                         data = f.read()
                     self.send_response(200)
+                    # Fixed content types: never the host's mime.types.
                     self.send_header("Content-Type",
-                                     mimetypes.guess_type(fname)[0]
-                                     or "application/octet-stream")
+                                     STATIC_CONTENT_TYPES[fname])
+                    if fname.endswith(".html"):
+                        self.send_header("Content-Security-Policy", CSP)
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(data)
+                    if not getattr(self, "_head_only", False):
+                        self.wfile.write(data)
                     return
             if parsed.path == "/health":
                 # Always 200: the backend itself is up even when fnn is
@@ -429,18 +702,26 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if parsed.path == "/api/dashboard":
                 with DB_LOCK:
+                    # Bounded page: the newest DASHBOARD_LIMIT links only
+                    # (rowid breaks created_at ties, so the page is
+                    # deterministic for links created in the same
+                    # second). link_count still reports every link.
                     rows = DB.execute(
                         "SELECT l.*, (SELECT COUNT(*) FROM invoices i "
                         "WHERE i.link_id=l.id AND i.status IN "
                         "('Paid','Settled')) AS paid_count FROM links l "
-                        "ORDER BY l.created_at DESC").fetchall()
+                        "ORDER BY l.created_at DESC, l.rowid DESC "
+                        "LIMIT ?", (DASHBOARD_LIMIT,)).fetchall()
                     agg = DB.execute(
                         "SELECT COUNT(*) AS n, COALESCE(SUM(l.price_shannons),0)"
                         " AS earned FROM invoices i JOIN links l "
                         "ON l.id=i.link_id WHERE i.status IN "
                         "('Paid','Settled')").fetchone()
+                    link_count = DB.execute(
+                        "SELECT COUNT(*) AS n FROM links").fetchone()["n"]
                 self._send(200, {
                     "links": [link_to_public(r, r["paid_count"]) for r in rows],
+                    "link_count": link_count,
                     "paid_count": agg["n"],
                     "total_earned_shannons": agg["earned"],
                 })
@@ -517,42 +798,17 @@ class Handler(BaseHTTPRequestHandler):
         except FnnError as e:
             self._send(502, {"error": str(e)})
         except Exception as e:
-            self._send(500, {"error": str(e)})
+            # Never echo internal exception text to clients; the
+            # operator gets the detail on stderr.
+            print(f"internal error on {self.command} {self.path!r}: {e!r}",
+                  file=sys.stderr, flush=True)
+            self._send(500, {"error": "internal server error"})
 
     def do_HEAD(self):
-        # Headers-only twin of GET for health checks (curl -I, uptime
-        # probes). Static files and /health handled; bodies never sent.
-        parsed = urlparse(self.path)
-        parts = [p for p in parsed.path.split("/") if p]
-        try:
-            if parsed.path == "/health":
-                data = json.dumps(self._health_payload()).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                return
-            fname = self._frontend_file(parsed)
-            if fname:
-                fpath = os.path.join(HERE, "frontend", fname)
-                if os.path.isfile(fpath):
-                    self.send_response(200)
-                    self.send_header("Content-Type",
-                                     mimetypes.guess_type(fname)[0]
-                                     or "application/octet-stream")
-                    self.send_header("Content-Length",
-                                     str(os.path.getsize(fpath)))
-                    self.end_headers()
-                    return
-            data = json.dumps({"error": "not found"}).encode()
-            self.send_response(404)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-        except Exception:
-            self.send_response(500)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        # Headers-only twin of GET for every route (curl -I, uptime
+        # probes): same status and Content-Length, body suppressed.
+        self._head_only = True
+        self.do_GET()
 
     def _method_not_allowed(self):
         self._send(405, {"error": "method not allowed"})
@@ -566,6 +822,10 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         try:
+            refusal = self._guard_request(check_origin=True)
+            if refusal:
+                self._send(*refusal)
+                return
             if parsed.path == "/api/links":
                 body = self._read_json()
                 # Non-string title/content (123, ["x"], True, ...) must
@@ -641,50 +901,50 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(410, {"error": "link is not active",
                                      "status": row["status"]})
                     return
-                with DB_LOCK:
-                    # Exclude invoices past their mint expiry from the
-                    # cap count, but do NOT overwrite their status: a
-                    # payment may have settled before expiry while RPC
-                    # refreshes were failing (node unreachable), and
-                    # the watcher (Open rows only) must keep
-                    # reconciling such rows to Paid. Counting only
-                    # unexpired Open rows still unblocks minting after
-                    # 50 abandoned mints ("retry shortly" becomes true
-                    # once the expiry has passed).
-                    open_n = DB.execute(
-                        "SELECT COUNT(*) AS n FROM invoices WHERE link_id=? "
-                        "AND status='Open' AND created_at>?",
-                        (link_id,
-                         int(time.time()) - INVOICE_EXPIRY_SECONDS)).fetchone()["n"]
-                if open_n >= MAX_OPEN_INVOICES_PER_LINK:
+                if not _reserve_mint_slot(link_id):
                     self._send(429, {"error": "too many open invoices for "
                                               "this link; retry shortly"})
                     return
                 try:
-                    invoice_address, payment_hash = fnn_new_invoice(
-                        row["price_shannons"],
-                        f"FiberGate: {row['title'][:120]}")
-                except FnnUnavailable:
-                    # Plain-English only: no raw OS/urllib detail field
-                    # to clients (/health carries the operator detail).
-                    self._send(502, {
-                        "error": f"Fiber node unreachable at {FNN_RPC_URL} "
-                                 f"— start the fnn node (see README) and "
-                                 f"retry. Creating links and the dashboard "
-                                 f"still work without it."})
-                    return
-                except FnnError:
-                    self._send(502, {
-                        "error": "Fiber node could not mint an invoice"})
-                    return
-                now = int(time.time())
-                with DB_LOCK:
-                    DB.execute(
-                        "INSERT INTO invoices (payment_hash, link_id,"
-                        " invoice_address, status, created_at)"
-                        " VALUES (?,?,?, 'Open', ?)",
-                        (payment_hash, link_id, invoice_address, now))
-                    DB.commit()
+                    try:
+                        invoice_address, payment_hash = fnn_new_invoice(
+                            row["price_shannons"],
+                            f"FiberGate: {row['title'][:120]}")
+                    except FnnUnavailable:
+                        # Plain-English only: no raw OS/urllib detail
+                        # field to clients (/health carries the operator
+                        # detail).
+                        self._send(502, {
+                            "error": f"Fiber node unreachable at "
+                                     f"{FNN_RPC_URL} — start the fnn node "
+                                     f"(see README) and retry. Creating "
+                                     f"links and the dashboard still work "
+                                     f"without it."})
+                        return
+                    except FnnError:
+                        self._send(502, {
+                            "error": "Fiber node could not mint an "
+                                     "invoice"})
+                        return
+                    now = int(time.time())
+                    try:
+                        with DB_LOCK:
+                            DB.execute(
+                                "INSERT INTO invoices (payment_hash, link_id,"
+                                " invoice_address, status, created_at)"
+                                " VALUES (?,?,?, 'Open', ?)",
+                                (payment_hash, link_id, invoice_address, now))
+                            DB.commit()
+                    except sqlite3.IntegrityError:
+                        # A node replaying a payment_hash must not turn
+                        # into a 500 leaking the schema; the row already
+                        # recorded stands.
+                        self._send(502, {"error": "Fiber node returned an "
+                                                  "invoice that is already "
+                                                  "recorded"})
+                        return
+                finally:
+                    _release_mint_slot(link_id)
                 self._send(201, {
                     "invoice_address": invoice_address,
                     "payment_hash": payment_hash,
@@ -739,21 +999,78 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
         except BodyTooLarge as e:
             self._send(413, {"error": str(e)})
+        except BodyUnsupported as e:
+            self._send(415, {"error": str(e)})
+        except BodyTimeout as e:
+            self._send(408, {"error": str(e)})
         except BodyInvalid as e:
-            self._send(400, {"error": str(e)})
+            self._send(e.status, {"error": str(e)})
         except FnnUnavailable as e:
             self._send(502, {"error": "Fiber node unreachable",
                              "fnn_error": str(e)})
         except FnnError as e:
             self._send(502, {"error": str(e)})
         except Exception as e:
-            self._send(500, {"error": str(e)})
+            print(f"internal error on {self.command} {self.path!r}: {e!r}",
+                  file=sys.stderr, flush=True)
+            self._send(500, {"error": "internal server error"})
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that sheds load past MAX_CONCURRENT_REQUESTS.
+
+    Unbounded thread-per-connection lets a loopback client pile up
+    request threads; past the cap a request gets a 503 instead of a
+    new thread.
+    """
+
+    request_queue_size = 128
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._active = 0
+        self._active_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self._active_lock:
+            shed = self._active >= MAX_CONCURRENT_REQUESTS
+            if not shed:
+                self._active += 1
+        if shed:
+            self._shed(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._active_lock:
+                self._active -= 1
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active -= 1
+
+    def _shed(self, request):
+        body = json.dumps({"error": "server busy — retry shortly"}).encode()
+        head = (b"HTTP/1.0 503 Service Unavailable\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                b"Connection: close\r\n\r\n")
+        try:
+            request.sendall(head + body)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
 
 if __name__ == "__main__":
     threading.Thread(target=watch_loop, daemon=True).start()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        server = BoundedThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError as e:
         sys.exit(f"error: cannot bind 127.0.0.1:{PORT} ({e}) — port "
                  f"already in use? Stop the other process or retry with "

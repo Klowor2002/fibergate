@@ -21,8 +21,11 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"
 async function loadDashboard() {
   try {
     const d = await api("/api/dashboard");
+    /* link_count is the total; d.links is the newest page (200). */
+    const total = (typeof d.link_count === "number") ? d.link_count
+                                                     : d.links.length;
     $("dash-summary").textContent =
-      d.links.length + " link(s) · " + d.paid_count + " paid · earned " +
+      total + " link(s) · " + d.paid_count + " paid · earned " +
       shannonsToCkb(d.total_earned_shannons) + " CKB";
     $("dash-rows").innerHTML = d.links.map((l) =>
       "<tr><td>" + esc(l.title) + "</td><td>" + shannonsToCkb(l.price_shannons) +
@@ -69,6 +72,7 @@ if (m) {
     $("pw-unpaid").hidden = true;
     $("pw-paid").hidden = false;
     clearInterval(pollTimer);
+    loadDashboard();  // the paid count/earned total changed
   };
   const check = async () => {
     try {

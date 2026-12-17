@@ -48,7 +48,7 @@ A creator creates a link with a title, content text, and a price in shannons (PO
 
 Why per-buyer invoices: an invoice's payment_hash is decodable from the invoice itself, so one shared invoice per link would let every later visitor reuse the first buyer's payment hash and unlock for free. Minting a fresh invoice per buyer makes each unlock cost one real payment (app/backend.py unlock model, cross-link guarded in the test suite).
 
-No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (39 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow.
+No-node judge path: with no fnn node reachable the backend still boots (one-line warning), /health returns HTTP 200 with ok:false, link creation and the dashboard work, invoice minting returns a friendly plain-English 502, and the paywall shows title/price plus a retrying unreachable message instead of a traceback. The automated suite (53 tests, Python stdlib unittest; GitHub Actions on 3.12/3.13) runs the real backend against both a dead fnn URL and an in-process mock fnn — no real node or funds needed to verify the core flow — and includes a hardening suite (Host allowlist against DNS rebinding, cross-origin/content-type refusals, bounded request and node-answer sizes, concurrency caps, atomic invoice-cap reservation).
 
 The live two-node testnet demo (demo_e2e.py, explicit 1-hop router because a private loopback channel is not in the gossip graph) needs the maintainer's private fnn stack and a funded channel; it is not part of a fresh clone. Mock-track results must never be presented as a live channel payment.
 ```
@@ -60,7 +60,7 @@ Backend: Python (stdlib only, no dependencies to install) — http.server Thread
 Frontend: vanilla HTML/CSS/JS, no build step, no package.json.
 Payments: Fiber Network payment channels on CKB testnet (currency Fibt); buyer pays from their own Fiber wallet/node (e.g. fnn-cli payment send_payment --invoice ... on a gossip-routable channel).
 Demo driver: demo_e2e.py (maintainer two-node loopback stack; explicit-router payment for a private channel).
-Tests/CI: Python unittest suite (39 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
+Tests/CI: Python unittest suite (53 tests) in tests/; GitHub Actions (.github/workflows/tests.yml) on Python 3.12 and 3.13.
 Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverless deployment: the service is a loopback-only local server by design.
 ```
 
@@ -71,6 +71,7 @@ Verified here: Python 3.12.3 (Linux x86_64) and CI 3.12/3.13. No Vercel/serverle
 2. Graceful no-node degradation: the same backend boots and serves link creation, dashboard, and friendly 502/retry states with no fnn node running, so judges can verify most of the product from a cold clone with zero setup.
 3. Race-safe cancellation: after a blocking invoice refresh, the content handler re-reads link + invoice under lock, so a creator cancel landing mid-refresh still returns 410 instead of serving paid content.
 4. Stale-invoice reconciliation: invoices past their 3600s mint expiry stop counting toward the 50-open-invoice cap so abandoned mints cannot brick a link, while a late-settling payment on such an invoice is still reconciled to Paid by the background watcher instead of being overwritten to Expired.
+5. Browser-side hardening of a loopback service: a Host allowlist (DNS rebinding), cross-origin POST refusal and JSON-only bodies, plus bounded request/node-answer sizes and a concurrency cap — each with a regression test that fails without it.
 ```
 
 **Demo video URL**
@@ -174,7 +175,7 @@ exists (no `package.json`, `requirements.txt`, or `pyproject.toml`).
 | 1. Clone | `git clone https://github.com/Klowor2002/fibergate.git && cd fibergate` | clean tree at default branch | ~1.2s (network-dependent) |
 | 2. Branch check | `git rev-parse --short HEAD` | default branch `master` (post-merge final tree — do not check out `judge-walk-validation-fixes`; that pre-merge head `30fd6e7` is historical, see §5) | instant |
 | 3. Compile check | `python3 -m py_compile app/backend.py demo_e2e.py tests/test_backend_smoke.py tests/test_demo_e2e_cold.py` | no output, exit 0 | ~0.11s |
-| 4. Full suite | `python3 -m unittest discover -s tests -v` | `Ran 34 tests in <seconds>s` + `OK` at `30fd6e7` (current final suite: `Ran 39 tests`) | 11.1s wall (suite: 10.883s), **34 pass / 0 fail** |
+| 4. Full suite | `python3 -m unittest discover -s tests -v` | `Ran 34 tests in <seconds>s` + `OK` at `30fd6e7` (current final suite: `Ran 53 tests`) | 11.1s wall (suite: 10.883s), **34 pass / 0 fail** |
 | 5. Mock paid-flow proof (optional, on camera) | `python3 -m unittest discover -s tests -k test_mint_pay_unlock_flow_and_cross_link_guard -v` | 1 test `ok`, `OK` | ~1.8s wall (1.744s) |
 | 6. Boot (no node) | `FIBERGATE_DB=/tmp/fibergate-demo.db python3 app/backend.py` (Terminal 1) | `FiberGate backend on http://127.0.0.1:8080 …` + one-line `Warning: Fiber node not reachable … GET /health reports ok:false.` | listening <1s |
 | 7. Health | `curl -s http://127.0.0.1:8080/health` | HTTP 200 `{"ok": false, "fnn_error": "fnn unreachable at http://127.0.0.1:8227 (…)", "currency": "Fibt"}` | instant (loopback) |
@@ -215,7 +216,9 @@ alternate port `FIBERGATE_PORT=8081` verified the same way.
    not deliberate sharing by a payer.
 4. **Text content only.** Title ≤200 chars, content ≤100,000 chars,
    price a positive integer ≤10,000 CKB (booleans rejected), body
-   ≤256 KB (`413`), ≤50 unexpired open invoices per link (`429`).
+   ≤256 KB (`413`), ≤50 unexpired open invoices per link (`429`),
+   ≤64 concurrent requests (`503`), 15 s request read timeout (`408`),
+   dashboard lists the newest 200 links (`link_count` is the total).
    File/video "support" is pasting a link as text — nothing is fetched,
    hosted, or played.
 5. **Buyer payment is external.** No wallet connect in the app; the
