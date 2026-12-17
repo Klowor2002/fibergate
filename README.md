@@ -66,7 +66,10 @@ python3 backend.py            # http://127.0.0.1:8080
 Env: `FNN_RPC_URL` (default `http://127.0.0.1:8227`),
 `FIBERGATE_CURRENCY` (default `Fibt` — testnet; mainnet is `Fibb`),
 `FIBERGATE_PORT` (default 8080), `FIBERGATE_DB`
-(default `app/data/fibergate.db`). Binds 127.0.0.1 only.
+(default `app/data/fibergate.db`), `FIBERGATE_ALLOWED_HOSTS`
+(default empty — extra comma-separated `Host` names; loopback names
+`localhost`/`127.0.0.0/8`/`::1` are always accepted). Binds 127.0.0.1
+only.
 
 Demo flow: create a 1 CKB link → open it in a second browser context → pay
 the invoice from the buyer node → content unlocks in seconds → dashboard
@@ -131,7 +134,24 @@ GitHub Actions runs the same suite on push and pull requests
   are root-absolute).
 - **Reachable only as 127.0.0.1** — the backend binds loopback only, by
   design. On a remote/VM judge box, open it on that same machine (or
-  tunnel, e.g. `ssh -L 8080:127.0.0.1:8080 …`).
+  tunnel, e.g. `ssh -L 8080:127.0.0.1:8080 …`). With a tunnel or a
+  reverse proxy that forwards a different `Host` or sends its own
+  `Origin` (e.g. a Codespaces / cloud-IDE preview URL), add that name
+  to `FIBERGATE_ALLOWED_HOSTS=name.example.com` — otherwise the request
+  gets a `403` naming the refused `Host` (that refusal is the
+  DNS-rebinding guard, see Security notes).
+- **`403` with "Host header … is not allowed"** — the request's `Host`
+  is not a loopback name (see the previous item). It is not a server
+  fault: browse `http://127.0.0.1:<port>/`, or allow the name with
+  `FIBERGATE_ALLOWED_HOSTS`.
+- **`415` on `POST /api/links` or `…/cancel`** — the request body must
+  be sent as `Content-Type: application/json` (the UI does). Form and
+  plain-text POSTs are refused so a web page you are visiting cannot
+  create or cancel links through your browser (`curl -H 'Content-Type:
+  application/json' …` works as in the smoke above).
+- **`408` / `503`** — `408` means the request body did not arrive in
+  time (15 s); `503` means more than 64 requests are in flight and the
+  server shed the load; retry.
 - **`demo_e2e.py` says fnn-cli not found / exits 2** — expected on a
   fresh clone: that script drives the maintainer's private two-node
   stack (`node/fnn-cli`, not in this repo; see its docstring). Judges:
@@ -156,13 +176,32 @@ GitHub Actions runs the same suite on push and pull requests
   `Expired` only after the node confirms it unpaid — while RPC is
   failing the row stays `Open`, so a payment that settled before
   expiry still reconciles to `Paid` instead of being expired away).
-- All SQL parameterized; static file serving is a fixed whitelist.
+- All SQL parameterized; static file serving is a fixed whitelist with
+  fixed content types.
 - Node failures are mapped, not leaked: invoice minting with fnn
   unreachable → `502` with a plain-English `error` only (no raw
   socket/urllib `detail` field to clients; the operator diagnostic
   reason appears only in `GET /health`'s `fnn_error` on this
   loopback-bound service); malformed or non-object JSON → `400`,
-  oversized body → `413`.
+  oversized body → `413`. A `500` carries no exception text.
+- DNS rebinding: every request's `Host` must be a loopback name (or
+  listed in `FIBERGATE_ALLOWED_HOSTS`), otherwise `403` — an attacker
+  page whose domain resolves to 127.0.0.1 still sends its own `Host`.
+- Cross-site requests: body-bearing `POST`s must be
+  `Content-Type: application/json` (`415` otherwise) and an `Origin`
+  that is not this page's own origin (`Origin` host:port ≠ `Host`) is
+  refused (`403`), so a page you are visiting — including one on
+  another loopback port — cannot create or cancel links through your
+  browser. Same-origin `POST`s from the FiberGate page and `curl`
+  (no `Origin`) are unaffected.
+- Bounded by construction: 15 s request read timeout (`408`), 64
+  concurrent requests (`503` beyond), 1 MiB cap on fnn RPC answers,
+  200 newest links per dashboard page (`link_count` reports the total),
+  and the 50-open-invoice cap is reserved atomically so parallel mints
+  cannot exceed it.
+- Responses carry `Cache-Control: no-store` (API), `nosniff`,
+  `X-Frame-Options: DENY`, a self-only CSP on the HTML page, and a
+  `Server: FiberGate` banner (no Python build).
 
 ## Status
 

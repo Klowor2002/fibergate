@@ -44,6 +44,7 @@ secret):
 | `FIBERGATE_CURRENCY` | `Fibt` | Invoice currency. `Fibt` is testnet; mainnet is `Fibb` (not audited here). |
 | `FIBERGATE_PORT` | `8080` | Listen port. Out-of-range/non-numeric exits with a hint, no traceback. |
 | `FIBERGATE_DB` | `app/data/fibergate.db` | SQLite file. Must be a writable **file** path; a bare filename works, a directory does not, and a set-but-empty value exits with a hint (SQLite `connect("")` would silently use temporary storage lost on restart — unset it for the default). |
+| `FIBERGATE_ALLOWED_HOSTS` | *(empty)* | Extra comma-separated `Host` names to accept besides loopback (`localhost`, `127.0.0.0/8`, `::1`). Only needed behind a tunnel/proxy that rewrites `Host`; anything else gets `403`. |
 
 The backend binds `127.0.0.1` only.
 
@@ -66,7 +67,7 @@ Expected:
 
   ```text
   ----------------------------------------------------------------------
-  Ran 39 tests in <seconds>s
+  Ran 53 tests in <seconds>s
 
   OK
   ```
@@ -76,7 +77,11 @@ Expected:
   (the cold-judge case) and once against an in-process mock fnn — plus
   edge-config tests (bare `FIBERGATE_DB` filename, empty
   `FIBERGATE_DB`, malformed `FNN_RPC_URL`, DB-path-is-a-directory)
-  and startup-error tests. GitHub Actions
+  and startup-error tests, plus the round-2 hardening suite
+  (`tests/test_hardening.py`: Host allowlist / DNS rebinding,
+  cross-origin and content-type refusals, deep-JSON `400`, slow-body
+  `408`, connection cap `503`, invoice-cap race, bounded dashboard,
+  bounded node answers, response headers, `HEAD` parity). GitHub Actions
   (`.github/workflows/tests.yml`) runs the same discover command on
   push/pull request under Python 3.12 and 3.13.
 
@@ -91,7 +96,14 @@ What the suite proves without any real node or funds:
 - validation/caps (title/content/price/body size), public metadata
   leaks no content/hashes/creator token, cancel requires the creator
   token, static files are a fixed whitelist, paywall URLs are exactly
-  `/l/<id>` with an optional trailing slash (deeper paths `404`).
+  `/l/<id>` with an optional trailing slash (deeper paths `404`);
+- hardening: a non-loopback `Host` is `403` (DNS rebinding), a
+  cross-origin `Origin` on `POST` is `403`, a non-JSON body is `415`,
+  ~200 KB of nested JSON is `400` (never a `500` with interpreter
+  text), a stalled request body is `408`, more than 64 concurrent
+  requests get `503`, 60 parallel mints stop at exactly 50 open
+  invoices, the dashboard lists at most the newest 200 links, and a
+  2 MB node answer is refused instead of being read without limit.
 
 ## 2. Start the backend and run the 60-second HTTP smoke
 
@@ -131,7 +143,8 @@ curl -s -X POST http://127.0.0.1:8080/api/links -H 'Content-Type: application/js
 
 curl -s http://127.0.0.1:8080/api/dashboard
 # expect HTTP 200: {"links": [ ...your link, without content/token/hashes... ],
-#                   "paid_count": 0, "total_earned_shannons": 0}
+#                   "link_count": 1, "paid_count": 0, "total_earned_shannons": 0}
+# (links = the newest 200 links; link_count = how many exist in total)
 
 curl -s -X POST http://127.0.0.1:8080/api/links/<id>/invoice
 # no node → expect HTTP 502, body is the plain-English error only, e.g.:
@@ -248,6 +261,9 @@ maintainer-dated claims, not as independent re-proof by this audit.
 | Blank page, or `/l/<id>` shows the create form | Browse via the backend (`http://127.0.0.1:<port>/...`), never `file://`. Use the exact `/l/<id>` (optional trailing slash) link from the create response; deeper paths are `404`. |
 | Can't reach it from another machine | By design it binds loopback only. Run it on the judge machine itself, or tunnel (`ssh -L 8080:127.0.0.1:8080 …`). |
 | Paywall stuck on “Fiber node is unreachable…” | Seller fnn isn't running/reachable (or `FNN_RPC_URL` differs). Start fnn on testnet with a funded channel; the page retries automatically. |
+| `403` “Host header … is not allowed” | The request's `Host` is not a loopback name. Browse `http://127.0.0.1:<port>/`, or (behind a tunnel/proxy that rewrites `Host`) restart with `FIBERGATE_ALLOWED_HOSTS=<that name>`. Not a server fault — this is the DNS-rebinding guard. |
+| `415` on `POST /api/links` / `…/cancel` | Send the body as `Content-Type: application/json` (`curl -H 'Content-Type: application/json' …`, or the UI). Form/plain-text POSTs are refused on purpose (cross-site request guard). |
+| `408` / `503` | `408`: the body did not arrive within 15 s. `503`: more than 64 requests in flight; retry. |
 | `demo_e2e.py` exits 2, “fnn-cli not found” | Expected on a fresh clone (§5). Use §1–§4 instead. |
 | Tests fail to start / port conflicts inside the suite | The suite binds only ephemeral loopback ports and temp DBs; ensure loopback binding is allowed and re-run `python3 -m unittest discover -s tests -v` from the repo root. |
 
@@ -292,7 +308,11 @@ environment variables only.
 - **Loopback demo, not a hosted service:** binds `127.0.0.1` only, no
   TLS, no accounts/sessions/auth beyond the per-link creator token.
   Anyone who can reach the loopback port (or your tunnel) can use the
-  API. There is no deployment config (e.g. Vercel) in this repo.
+  API. The round-2 Host allowlist, `Origin` check and JSON-only bodies
+  stop a *browser page* on another origin from driving it (DNS
+  rebinding, cross-site form/fetch POSTs); they are not authentication
+  and do nothing against a process on the same machine that speaks
+  HTTP directly. There is no deployment config (e.g. Vercel) in this repo.
   GitHub Actions runs §1's unittest command on push/pull request
   (Python 3.12/3.13, `.github/workflows/tests.yml`); running it
   locally remains the authoritative cold-clone check.
@@ -310,7 +330,9 @@ environment variables only.
   price a positive integer ≤ 10,000 CKB (booleans rejected), body
   ≤ 256 KB (`413` beyond), ≤ 50 open invoices per link (`429` beyond;
   invoices past their 3600s mint expiry stop counting at the next
-  mint).
+  mint), ≤ 64 concurrent requests (`503` beyond), 15 s request read
+  timeout (`408`), ≤ 200 newest links per dashboard page, ≤ 1 MiB per
+  fnn RPC answer.
   A background watcher polls open invoices every 10 s; the paywall
   polls every 5 s and refreshes status live.
 - **Maintainer-coupled demo script:** `demo_e2e.py` assumes the
